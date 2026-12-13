@@ -1,0 +1,6 @@
+<RCC>
+    <qresource prefix="/">
+        <file>assets/error_sphere.obj</file>
+        <file>assets/constraint-chevron.svg</file>
+    </qresource>
+</RCC>

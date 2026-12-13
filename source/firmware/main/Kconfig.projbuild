@@ -1,0 +1,23 @@
+menu "DSS test options"
+
+config DSS_MODULE_TEST
+    bool "Run ADS1220 and SD hardware module tests at boot"
+    default n
+    help
+        Replaces the normal station startup path with a hardware-in-the-loop
+        test sequence. The sequence mounts and writes the SD card, starts the
+        ADS1220 and runs a cancellable SD upload test.
+
+endmenu
+
+menu "DSS debug options"
+
+config DSS_STATE_MACHINE_DEBUG_LOG
+    bool "Print system state snapshot every second"
+    default n
+    help
+        Prints the complete system state once per second, including both the
+        state machine network state and the TCP transport connection state.
+        Keep this disabled in normal firmware to avoid periodic log traffic.
+
+endmenu

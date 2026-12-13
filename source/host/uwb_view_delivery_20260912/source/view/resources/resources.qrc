@@ -1,0 +1,5 @@
+<RCC>
+    <qresource prefix="/">
+        <file>assets/error_sphere.obj</file>
+    </qresource>
+</RCC>

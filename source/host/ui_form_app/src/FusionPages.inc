@@ -1,0 +1,109 @@
+#include <QScrollArea>
+#include <QScrollBar>
+#include <QScroller>
+#include <QGroupBox>
+#include <QFormLayout>
+#include <QSpinBox>
+#include <QDoubleSpinBox>
+#include <QHostAddress>
+#include <QTabBar>
+#include <QSettings>
+
+void AppWindow::installFusionPages() {
+  auto* tabs = tunnelTabs_;
+  auto* control = tabs->widget(2);
+  auto* calibration = tabs->widget(3);
+  auto* appearance = tabs->widget(4);
+  tabs->removeTab(4);
+  tabs->tabBar()->moveTab(3,2);
+  tabs->setTabText(3,tr("指令控制"));
+  installFusionMeasure(calibration,control);
+  installDistanceRows(calibration);
+  tabs->addTab(makeFusionScan(),tr("工程与扫码"));
+  auto* settings = new QScrollArea;
+  settings->setWidgetResizable(true);
+  auto* body = new QWidget;
+  settings->setWidget(body);
+  tabs->addTab(settings,tr("设置"));
+  auto* grid = new QGridLayout(body);
+  grid->setColumnStretch(0,1); grid->setColumnStretch(1,1);
+  auto* themes = new QGroupBox(tr("外观"));
+  grid->addWidget(themes,1,0,1,2);
+  auto* strip = new QHBoxLayout(themes);
+  auto* gallery = appearance->findChild<QListWidget*>("themeGallery");
+  gallery->setFlow(QListView::LeftToRight);
+  gallery->setWrapping(false);
+  gallery->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
+  gallery->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+  gallery->setMinimumHeight(232);
+  QScroller::grabGesture(gallery->viewport(),QScroller::TouchGesture);
+  auto arrow = [=](int direction){
+    auto* b = new QPushButton(direction<0?tr("◀"):tr("▶"));
+    b->setAccessibleName(direction<0?tr("向左浏览主题"):tr("向右浏览主题"));
+    connect(b,&QPushButton::clicked,gallery,[=]{auto* bar=gallery->horizontalScrollBar();bar->setValue(bar->value()+direction*gallery->gridSize().width());});
+    strip->addWidget(b);
+  };
+  arrow(-1); strip->addWidget(appearance,1); arrow(1);
+  appearance->layout()->setContentsMargins(2,2,2,2);
+  appearance->show();
+  setWindowTitle(tr("UWB Station Lite · Fusion 07"));
+  QSettings cfg("dss","uwb_station_fusion");
+  auto* net = new QGroupBox(tr("网络"));
+  grid->addWidget(net,0,0);
+  auto* form = new QFormLayout(net);
+  form->setContentsMargins(24,24,24,24);
+  form->setVerticalSpacing(14);
+  auto* external = new QCheckBox(tr("使用外部后端（启动器不启动本机 Backend）"));
+  external->setChecked(cfg.value("network/external",0).toInt()!=0);
+  form->addRow(external);
+  auto* host = new QLineEdit(cfg.value("network/host","127.0.0.1").toString());
+  auto* bind = new QLineEdit(cfg.value("network/bind","192.168.137.201").toString());
+  auto port = [&](const char* key,int fallback){auto* p=new QSpinBox; p->setRange(1,65535);p->setValue(cfg.value(key,fallback).toInt());return p;};
+  auto* ctl = port("network/control",54320);
+  auto* sensor = port("network/device",55321);
+  form->addRow(tr("后端 IPv4"),host);
+  form->addRow(tr("控制端口"),ctl);
+  form->addRow(tr("本机设备监听 IPv4"),bind);
+  form->addRow(tr("设备 TCP 端口"),sensor);
+  auto toggle = [=](bool remote){ host->setEnabled(remote); bind->setEnabled(!remote);sensor->setEnabled(!remote); if(!remote)host->setText("127.0.0.1"); };
+  connect(external,&QCheckBox::toggled,net,toggle);toggle(external->isChecked());
+  if (!cloud_gateway_mode_) {current_backend_host_=host->text();control_port_=ctl->value();}
+  form->addRow(new QLabel(tr("本机控制仅监听 127.0.0.1，兼容端口固定 54322。修改设备端口不会改写固件。")));
+  auto* save = new QPushButton(tr("保存网络配置 · 重启后生效"));
+  auto* reset = new QPushButton(tr("填入默认值"));
+  form->addRow(reset,save);
+  connect(reset,&QPushButton::clicked,net,[=]{external->setChecked(false);host->setText("127.0.0.1");bind->setText("192.168.137.201");ctl->setValue(54320);sensor->setValue(55321);});
+  connect(save,&QPushButton::clicked,net,[=,this]{
+    auto ipv4=[](QLineEdit* e){return QHostAddress(e->text().trimmed()).protocol()==QAbstractSocket::IPv4Protocol;};
+    if(!ipv4(host)||QHostAddress(host->text().trimmed()).isNull()||host->text().trimmed()=="0.0.0.0"||!ipv4(bind)||(!external->isChecked()&&(ctl->value()==sensor->value()||ctl->value()==54322||sensor->value()==54322))){ QMessageBox::warning(this,tr("网络"),tr("请检查 IPv4 地址及端口冲突。"));return; }
+    QSettings s("dss","uwb_station_fusion");
+    s.setValue("network/external",int(external->isChecked()));s.setValue("network/host",host->text().trimmed());s.setValue("network/bind",bind->text().trimmed());s.setValue("network/control",ctl->value());s.setValue("network/device",sensor->value());s.sync();
+    QMessageBox::information(this,tr("网络"),s.status()==QSettings::NoError?tr("已保存。请退出后重新运行启动器。 "):tr("保存失败"));
+  });
+  auto* constraints = new QGroupBox(tr("测距与定位"));
+  grid->addWidget(constraints,0,1);
+  auto* f = new QFormLayout(constraints);f->setContentsMargins(24,24,24,24);f->setVerticalSpacing(14);
+  auto number=[&](QString name,QString key,double min,double max,double def){auto* box=new QDoubleSpinBox;box->setRange(min,max);box->setSingleStep(0.05);box->setSuffix(" m");box->setValue(cfg.value(key,def).toDouble());f->addRow(name,box);return box;};
+  auto* width=number(tr("两侧天线有效宽度（0 关闭）"),"Fusion/width",0,500,0);
+  width->setObjectName("fusionSettingsWidth");
+  auto* residual=number(tr("最大测距残差"),"Fusion/residual",0.01,20,0.5);
+  auto* repeat=number(tr("三轮坐标最大偏差"),"Fusion/repeat",0.01,20,0.75);
+  auto* interval=new QSpinBox;interval->setRange(250,60000);interval->setSuffix(" ms");interval->setValue(cfg.value("Fusion/interval",1000).toInt());f->addRow(tr("跟踪定时周期"),interval);
+  auto* defaults=new QPushButton(tr("填入默认值"));auto* apply=new QPushButton(tr("应用定位参数"));f->addRow(defaults,apply);
+  auto* hint=new QLabel(tr("有效宽度为两侧天线间距，不是隧道直径。跟踪周期不代表实际测距耗时。"));hint->setWordWrap(true);f->addRow(hint);
+  connect(defaults,&QPushButton::clicked,constraints,[=]{width->setValue(0);residual->setValue(0.5);repeat->setValue(0.75);interval->setValue(1000);});
+  connect(apply,&QPushButton::clicked,constraints,[=,this]{
+    if(tunnelMeasuring_){hint->setText(tr("正在测距，请在本轮结束后应用。"));return;}
+    QSettings s(workSettings(),QSettings::IniFormat);s.setValue("Fusion/width",width->value());s.setValue("Fusion/residual",residual->value());s.setValue("Fusion/repeat",repeat->value());s.setValue("Fusion/interval",interval->value());s.sync();
+    if(s.status()!=QSettings::NoError){hint->setText(tr("保存失败"));return;}
+    if(auto* w=findChild<QDoubleSpinBox*>("fusionPanelWidth"))w->setValue(width->value());
+    tunnelTrackingTimer_->setInterval(interval->value());hint->setText(tr("已保存，下一轮使用新参数。"));
+  });
+  auto reload=[=,this]{QSettings s(workSettings(),QSettings::IniFormat);
+    width->setValue(s.value("Fusion/width",0).toDouble());residual->setValue(s.value("Fusion/residual",0.5).toDouble());repeat->setValue(s.value("Fusion/repeat",0.75).toDouble());interval->setValue(s.value("Fusion/interval",1000).toInt());
+    if(auto* w=findChild<QDoubleSpinBox*>("fusionPanelWidth"))w->setValue(width->value());
+    if(auto* h=findChild<QDoubleSpinBox*>("advancingHeight")){QSignalBlocker block(h);h->setValue(s.value("Fusion/advancingHeight",0).toDouble());}
+    hint->setText(tr("当前工作区定位参数，应用后下一轮生效。"));
+  };connect(this,&AppWindow::workspaceChanged,body,reload);reload();
+  tabs->setCurrentWidget(tunnelMapPage_);
+}

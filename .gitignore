@@ -1,0 +1,14 @@
+/artifacts/host/bin/logs/
+/artifacts/host/bin/ui/ui_form_app.exe
+/sensor_test/uuid_settings.json
+
+# Track only the source tree and this policy.
+/*
+!/.gitignore
+!/source/
+/source/host/build-mingw/
+/source/host/build/
+/source/firmware/build/
+/source/firmware/managed_components/
+/source/firmware/sdkconfig.old
+__pycache__/

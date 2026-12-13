@@ -1,0 +1,26 @@
+# ESP-IDF component CMakeLists.txt for DW1000 BSP
+
+set(COMPONENT_SRCS
+    "DW1000/decadriver/deca_device.c"
+    "DW1000/decadriver/deca_params_init.c"
+    "DW1000/platform/port.c"
+    "DW1000/platform/deca_spi.c"
+    "DW1000/platform/deca_mutex.c"
+    "DW1000/platform/deca_sleep.c"
+    "DW1000/examples/ex_05a_ds_twr_init/ex_05a_main.c"
+    "DW1000/examples/ex_05b_ds_twr_resp/ex_05b_main.c"
+)
+
+set(COMPONENT_INCLUDE_DIRS
+    "DW1000/compiler"
+    "DW1000/decadriver"
+    "DW1000/platform"
+    "DW1000/examples/ex_05a_ds_twr_init"
+    "DW1000/examples/ex_05b_ds_twr_resp"
+)
+
+idf_component_register(
+    SRCS ${COMPONENT_SRCS}
+    INCLUDE_DIRS ${COMPONENT_INCLUDE_DIRS}
+    REQUIRES driver esp_timer esp_driver_gpio esp_driver_spi freertos
+)

@@ -1,0 +1,25 @@
+﻿[Unit]
+Description=Split Backend Service
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=120
+StartLimitBurst=8
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/split-backend
+EnvironmentFile=/opt/split-backend/split-backend.env
+ExecStartPre=/opt/split-backend/backend --check-config --env-file /opt/split-backend/split-backend.env --log-dir /opt/split-backend/logs/backend
+ExecStart=/opt/split-backend/backend --service --env-file /opt/split-backend/split-backend.env --log-dir /opt/split-backend/logs/backend
+Restart=on-failure
+RestartSec=3
+TimeoutStartSec=20
+TimeoutStopSec=10
+KillSignal=SIGTERM
+LimitNOFILE=65536
+User=root
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

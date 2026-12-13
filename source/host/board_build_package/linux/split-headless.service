@@ -1,0 +1,27 @@
+[Unit]
+Description=Split Headless Runtime
+After=network-online.target
+Wants=network-online.target
+After=split-backend.service
+Wants=split-backend.service
+StartLimitIntervalSec=120
+StartLimitBurst=8
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/split-headless
+EnvironmentFile=/opt/split-headless/split-headless.env
+ExecStartPre=/opt/split-headless/headless_app --config /opt/split-headless/split-headless.ini --check-config
+ExecStart=/opt/split-headless/headless_app --config /opt/split-headless/split-headless.ini --cloud-agent
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=20
+TimeoutStopSec=10
+KillSignal=SIGTERM
+LimitNOFILE=65536
+User=root
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
