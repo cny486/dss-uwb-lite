@@ -18,6 +18,8 @@
 #include <QDockWidget>
 #include <QDoubleValidator>
 #include <QEventLoop>
+#include <QElapsedTimer>
+#include <QtEndian>
 #include <QFormLayout>
 #include <QGridLayout>
 #include <QHeaderView>
@@ -375,7 +377,7 @@ void AppWindow::initializeTunnelPages()
   refresh->setInterval(1000);
   connect(refresh, &QTimer::timeout, this, [this] {
     const int interval = trackingInterval(workSettings());
-    if (interval != tunnelTrackingTimer_->interval()) tunnelTrackingTimer_->setInterval(interval);
+    if (!fastScheduled_ && interval != tunnelTrackingTimer_->interval()) tunnelTrackingTimer_->setInterval(interval);
     refreshTunnelDevices();
     if (tunnelTabs_->currentWidget() == tunnelMapPage_) renderTunnelMap();
   });
@@ -1459,8 +1461,11 @@ void AppWindow::updateTunnelVersion(const QString& ip, const QString& version)
   }
 }
 
+#include "FastRound.inc"
+
 void AppWindow::runTunnelRound()
 {
+  if(fastScheduled_){fastScheduled_=false;tunnelTrackingTimer_->setInterval(trackingInterval(workSettings()));}
   if (!tunnelTrackingTimer_->isActive() || tunnelMeasuring_ || uwbAutoSessionActive_ ||
       calibrationSessionActive_ || !tunnelUuidUpdates_.isEmpty()) return;
   auto robots = tunnelTrackedRobots_.values();
@@ -1489,6 +1494,9 @@ void AppWindow::measureTunnelTarget(const QString& uuid, bool advancing, const Q
   const double width = advancing ? positive(QStringLiteral("Fusion/width"), 0) : 0;
   int widthRounds = 0;
   const bool pairOnly = !partner.isEmpty();
+  QElapsedTimer elapsed;elapsed.start();
+  const int period=trackingInterval(workSettings());
+  bool fastUsed=false;
   const bool realtime = !advancing && !pairOnly && tunnelTrackedRobots_.contains(uuid);
   auto* status = pairOnly ? tunnelCommandStatus_ : tunnelStatus_;
   const auto showStatus = [this, status, uuid, pairOnly](const QString& text) {
@@ -1647,7 +1655,8 @@ void AppWindow::measureTunnelTarget(const QString& uuid, bool advancing, const Q
           !tunnelOtaBusy(reference);
     };
     UwbAutoRunReport report;
-    runAutoUwbRanging(devices, 4, false, false, false, schedule, roundText, 4, &report, rangeFeedback,
+    fastUsed=realtime && fusion.value("Fusion/fast",false).toBool() && runFastRound(devices,schedule,robotControl,report,rangeFeedback);
+    if(!fastUsed)runAutoUwbRanging(devices, 4, false, false, false, schedule, roundText, 4, &report, rangeFeedback,
                       robot ? &robotControl : nullptr);
     if (report.cancelled || !report.completed) {
       summary = QStringLiteral("测距中断");
@@ -1741,6 +1750,10 @@ used << key;
   showStatus(summary);
   refreshTunnelDevices();
   renderTunnelMap(advancing && positionAccepted);
+  if(fastUsed && tunnelTrackingTimer_->isActive() && !tunnelTrackedRobots_.isEmpty()){
+    fastScheduled_=true;
+    tunnelTrackingTimer_->start(int(std::max<qint64>(0,period-elapsed.elapsed())));
+  }
 }
 
 #include "FusionStations.inc"

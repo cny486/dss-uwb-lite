@@ -12481,6 +12481,8 @@ void AppWindow::onConnected(){
   requestList();
 }
 void AppWindow::onDisconnected(){
+  fastSessions_.clear();fastCapable_.clear();
+  if(!fastParticipants_.isEmpty()) {uwbAutoCancelled_=true;if(uwbWaitLoop_)uwbWaitLoop_->quit();}
   projectReady_=false;projectEpoch_.clear();
   if (deviceSettingsPanel_) deviceSettingsPanel_->setBackendConnected(false);
   autoBatteryRequestQueue_.clear();
@@ -12809,6 +12811,7 @@ QString AppWindow::requestDebounceKey(const QJsonObject& o) const {
       action != QStringLiteral("list_devices")) {
     return QString();
   }
+  if (o.value("id").toString().startsWith("ufst-")) return {};
   QJsonObject normalized = o;
   normalized.remove(QStringLiteral("id"));
   return action + QStringLiteral("|") + QString::fromUtf8(QJsonDocument(normalized).toJson(QJsonDocument::Compact));
@@ -14518,6 +14521,23 @@ void AppWindow::processPendingSocketMessages(){
     }
     if (kind=="event"){
       const QString ev = o.value("event").toString();
+      if(ev=="sensors_count_changed") {
+        const auto d=o["data"].toObject();const auto ip=d["ip"].toString(),session=d["session_id"].toString();
+        const bool online=d["state"].toString()=="connected";
+        if(online || fastSessions_.value(ip).isEmpty() || fastSessions_.value(ip)==session){
+          if(online)fastSessions_[ip]=session;else fastSessions_.remove(ip);
+          fastCapable_.remove(ip);
+          if(fastParticipants_.contains(ip)){uwbAutoCancelled_=true;if(uwbWaitLoop_)uwbWaitLoop_->quit();}
+        }
+      }
+      if(ev=="uwb_fast") {
+        const auto d=o["data"].toObject();const auto ip=d["ip"].toString(),session=d["session_id"].toString();
+        if(fastReceive_ && fastParticipants_.contains(ip) && projectAllows(ip) && lastSensors_.contains(ip) &&
+           d["epoch"].toString()==projectEpoch_ && !session.isEmpty() && fastSessions_.value(ip,session)==session)
+          fastReceive_(d);
+        continue;
+      }
+      if(!fastParticipants_.isEmpty() && (ev=="uwb_measure_feedback" || ev=="uwb_result"))continue;
       if (ev=="backend_ready"){ appendLog("backend_ready"); continue; }
       if (ev=="cpu_drift_status"){
         const QJsonObject data = o.value(QStringLiteral("data")).toObject();

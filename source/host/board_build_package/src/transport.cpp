@@ -16,6 +16,7 @@
 #include <ctime>
 #include <climits>
 #include <cstring>
+#include <cmath>
 #include "../include/cmd_error.h"
 #include "base64.h"
 
@@ -1250,6 +1251,45 @@ bool SplitBackendServer::try_handle_sd_protocol_frame(const std::string& ip,
   return true;
 }
 
+void SplitBackendServer::parse_fast(const std::string& ip,uint64_t session,const uint8_t* data,size_t len){
+  std::unique_lock<std::mutex> lock(map_mtx_);
+  auto it=fast_requests_.find(ip);
+  if(it==fast_requests_.end() || it->second.session!=session || current_sensor_session(ip)!=session || !sensors_conns_.count(ip))return;
+  auto& req=it->second;
+  if(!scope_member_locked(ip,req.self) || (req.role&&!scope_member_locked({},req.peer)))return;
+  const auto epoch=scope_epoch_;
+  std::vector<std::pair<int,float>> events;
+  auto& buf=req.tail;
+  buf.append(reinterpret_cast<const char*>(data),len);
+  size_t pos=0;
+  while(pos+19<=buf.size()){
+    auto p=reinterpret_cast<const uint8_t*>(buf.data()+pos);
+    if(std::memcmp(p,"AT+\0",4)||std::memcmp(p+16,"EAT",3)){++pos;continue;}
+    pos+=19;
+    if(std::memcmp(p+4,"UFST",4) || (p[8]+256u*p[9]+65536u*p[10])!=req.id)continue;
+    int code=p[11];
+    if(!(req.role==0 ? code==1 : req.role==1 ? (code==3||code==4) : (code==2||code==5||code==6)))continue;
+    uint32_t bits=p[12]+256u*p[13]+65536u*p[14]+16777216u*p[15];
+    float meters;std::memcpy(&meters,&bits,4);
+    if(code==6 ? !(std::isfinite(meters)&&meters>0) : bits!=0)continue;
+    events.emplace_back(code,meters);
+  }
+  buf.erase(0,pos);
+  const auto id=req.id;
+  lock.unlock();
+  for(auto [code,raw]:events){
+    double distance=raw,offset=0;std::string source;
+    if(code==6){
+      if(uwb_calibration_mode_active_now())continue;
+      apply_uwb_calibration(4,raw,&distance,&offset,&source);
+      if(!std::isfinite(distance)||distance<=0)continue;
+    }
+    auto ev=simple_json::object();ev["kind"]="event";ev["event"]="uwb_fast";ev["data"]=simple_json::object();
+    auto& d=ev["data"];d["ip"]=ip;d["session_id"]=std::to_string(session);d["epoch"]=epoch;
+    d["attempt"]=int(id);d["code"]=code;d["distance"]=distance;push_event(ev);
+  }
+}
+
 void SplitBackendServer::rx_handle_sensors_bytes(const std::string& ip, uint64_t session_id, const uint8_t* data, size_t len){
   SlidingByteBuffer buf;
   size_t frames_extracted = 0;
@@ -1275,6 +1315,7 @@ void SplitBackendServer::rx_handle_sensors_bytes(const std::string& ip, uint64_t
       rawEvent["data"]["payload_b64"] = base64::encode(std::vector<uint8_t>(data, data + len));
       push_event(rawEvent);
     }
+    parse_fast(ip,session_id,data,len);
     uint64_t dat_frames_before = 0;
     bool ntp_ok_before = false;
     {

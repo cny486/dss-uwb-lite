@@ -33,7 +33,19 @@ typedef enum {
     UWB_FAULT_RECOVER_EVENT = 9, // 故障恢复，恢复到故障前模式
     UWB_ENTER_IDLE_EVENT = 10, // 结束当前流程并回到空闲态
 
+    UWB_FAST_TICK = 11,
 } dw1000_event_id_t;
+
+static inline bool uwb_fast_valid(uint64_t p)
+{
+    unsigned code = (uint16_t)(p >> 16), n = code / 1000 % 10;
+    unsigned f = code / 100 % 10, t = code % 100;
+    return (p >> 40) && (uint8_t)(p >> 32) == 4 &&
+           (code / 10000 == 1 || code / 10000 == 2) &&
+           (n == 1 || n == 3 || n == 5 || n == 7) &&
+           f >= 3 && f <= 5 && t >= 5 && t <= 50;
+}
+void uwb_fast_report(uint32_t id, uint8_t event, float distance);
 
 void IRAM_ATTR rx_intr_handler(void *arg);
 

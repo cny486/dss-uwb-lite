@@ -556,6 +556,13 @@ private:
   std::map<std::string, uint8_t> recent_uwb_measure_channels_; // ip->last sent ranging channel
   std::string scope_epoch_,scope_id_;
   std::map<std::string,bool> scope_members_;
+  struct FastRequest {
+    uint64_t session;
+    unsigned id, role, peer, self;
+    std::string tail;
+  };
+  std::map<std::string,FastRequest> fast_requests_;
+  void parse_fast(const std::string&,uint64_t,const uint8_t*,size_t);
   std::map<std::string,unsigned> scope_pending_;
   std::map<std::string,UwbCalibrationEntry> scope_default_;
   bool scope_member_locked(const std::string&,unsigned);

@@ -135,7 +135,7 @@ bool SplitBackendServer::tx_send_to_device(const std::string& channel,
       std::lock_guard<std::mutex> lk(map_mtx_);
       std::map<std::string, SOCKET>& conn_map = (channel == "uwb") ? uwb_conns_ : sensors_conns_;
       auto it = conn_map.find(targetIp);
-      if (it == conn_map.end() || (!scope_id_.empty() && (channel!="sensors" || !scope_packet_locked(targetIp,data)))) return false;
+      if (it == conn_map.end() || (channel=="sensors" ? !scope_packet_locked(targetIp,data) : !scope_id_.empty())) return false;
       targetSocket = it->second;
     }
     const bool sent = send_all(targetSocket, data.data(), data.size());
@@ -167,7 +167,7 @@ simple_json::Value SplitBackendServer::tx_broadcast_collect(const std::string& c
           if (index >= targets.size()) break;
           SOCKET socket = targets[index].second;
           {std::lock_guard<std::mutex> lk(map_mtx_);const auto& ip=targets[index].first;
-           if(!scope_id_.empty() && (channel!="sensors" || !sensors_conns_.count(ip) || sensors_conns_.at(ip)!=socket || !scope_packet_locked(ip,data)))continue;}
+           if(channel=="sensors" ? (!sensors_conns_.count(ip) || sensors_conns_.at(ip)!=socket || !scope_packet_locked(ip,data)) : !scope_id_.empty())continue;}
           success[index] = (socket != INVALID_SOCKET && send_all(socket, data.data(), data.size())) ? 1u : 0u;
           if (delay_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
         }
@@ -210,7 +210,7 @@ simple_json::Value SplitBackendServer::tx_send_list_collect(const std::string& c
           if (index >= targets.size()) break;
           SOCKET socket = targets[index].second;
           {std::lock_guard<std::mutex> lk(map_mtx_);const auto& ip=targets[index].first;
-           if(!scope_id_.empty() && (channel!="sensors" || !sensors_conns_.count(ip) || sensors_conns_.at(ip)!=socket || !scope_packet_locked(ip,data)))continue;}
+           if(channel=="sensors" ? (!sensors_conns_.count(ip) || sensors_conns_.at(ip)!=socket || !scope_packet_locked(ip,data)) : !scope_id_.empty())continue;}
           success[index] = (socket != INVALID_SOCKET && send_all(socket, data.data(), data.size())) ? 1u : 0u;
           if (delay_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
         }

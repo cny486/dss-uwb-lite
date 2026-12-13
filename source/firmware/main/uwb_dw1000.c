@@ -16,6 +16,8 @@
 #include "esp_event.h"
 #include "esp_timer.h"
 #include "uwb_dw1000.h"
+#include <math.h>
+#include "tcp_protocol.h"
 #include "constchar.h"
 #include "dss_str.h"
 #include "LED.h"
@@ -1068,6 +1070,7 @@ static uint64 get_sys_timestamp_u64(void)
     return ts;
 }
 
+static bool fast_tx_error;
 static void ds_TWR_initiate_internal(uint16_t dst_addr)
 {
     uwb_trace_stage_record(UWB_TRACE_STAGE_SEND_DS_POLL, dst_addr, uuid_addr, "ds_TWR_initiate_internal");
@@ -1085,7 +1088,7 @@ static void ds_TWR_initiate_internal(uint16_t dst_addr)
         s_ranging_control_timing.master_first_poll_tx_us == 0) {
         s_ranging_control_timing.master_first_poll_tx_us = esp_timer_get_time();
     }
-    dwt_starttx(DWT_START_TX_IMMEDIATE|DWT_RESPONSE_EXPECTED);
+    fast_tx_error = dwt_starttx(DWT_START_TX_IMMEDIATE|DWT_RESPONSE_EXPECTED) == DWT_ERROR;
 }
 
 static void rx_enable_immediate_internal(void)
@@ -1269,7 +1272,7 @@ void ds_TWR_respond(uint16_t dst_addr){
   //  vTaskDelay(pdMS_TO_TICKS(5)); //这里加个小延时
     dwt_writetxfctrl(sizeof(ds_TWR_response_msg), 0, 1);
     //debug_dw_dtu_3 = get_sys_timestamp_u64();
-    dwt_starttx(DWT_START_TX_IMMEDIATE|DWT_RESPONSE_EXPECTED);
+    fast_tx_error = dwt_starttx(DWT_START_TX_IMMEDIATE|DWT_RESPONSE_EXPECTED) == DWT_ERROR;
    // spi_unlock();
 }
 
@@ -1288,7 +1291,7 @@ void ds_TWR_send_done(uint16_t dst_addr, uint16_t done_count)
 
     dwt_writetxdata(sizeof(ds_done_msg), ds_done_msg, 0);
     dwt_writetxfctrl(sizeof(ds_done_msg), 0, 1);
-    dwt_starttx(DWT_START_TX_IMMEDIATE | DWT_RESPONSE_EXPECTED);
+    fast_tx_error = dwt_starttx(DWT_START_TX_IMMEDIATE | DWT_RESPONSE_EXPECTED) == DWT_ERROR;
 }
 
 //#define
@@ -1327,6 +1330,7 @@ void ds_TWR_final(uint16_t dst_addr){
 
      //打印接收时间戳和发送时间戳
  
+     fast_tx_error = ret == DWT_ERROR;
      if (ret == DWT_ERROR) {
          ESP_LOGE(TAG, "[RESP] dwt_starttx(DWT_START_TX_DELAYED))");
      } else {
@@ -2015,6 +2019,183 @@ static void twr_result_task(void *arg)
     }
 }
 
+// Owned exclusively by the DW event loop. A stale tick can only check the
+// current absolute deadlines; it cannot expire a replacement attempt.
+static struct {
+    uint32_t id, epoch;
+    uint16_t peer;
+    unsigned n, f, count, polls, misses;
+    bool master, started, awaiting;
+    int64_t timeout, deadline, next;
+    float samples[7];
+} fast;
+static esp_timer_handle_t fast_timer;
+
+void uwb_fast_report(uint32_t id, uint8_t event, float distance)
+{
+    uint32_t bits;
+    memcpy(&bits, &distance, sizeof(bits));
+    esp_send_at_to_edge((const uint8_t *)"UFST", id | ((uint64_t)event << 24) | ((uint64_t)bits << 32));
+}
+
+static void fast_tick(void *unused)
+{
+    (void)unused;
+    esp_event_post_to(dw1000_loop_handle, DW1000_EVENT_BASE, UWB_FAST_TICK, NULL, 0, 0);
+}
+
+static void fast_end(bool ok)
+{
+    if (!fast.id) return;
+    float result = 0;
+    if (ok && !fast.master) {
+        double sum = 0;
+        for (unsigned i = 0; i < fast.n; ++i) {
+            for (unsigned j = i; j && fast.samples[j] < fast.samples[j-1]; --j) {
+                float tmp = fast.samples[j];
+                fast.samples[j] = fast.samples[j-1];
+                fast.samples[j-1] = tmp;
+            }
+        }
+        for (unsigned i = 1; i + 1 < fast.n; ++i) sum += fast.samples[i];
+        result = fast.n == 1 ? fast.samples[0] : (float)(sum / (fast.n - 2));
+    }
+    if (fast.epoch == tcp_protocol_connection_epoch())
+        uwb_fast_report(fast.id, fast.master ? (ok ? 3 : 4) : (ok ? 6 : 5), result);
+    uwb_dw1000_stop_activity();
+    enter_uwb_rest_state();
+}
+
+static void fast_poll(void)
+{
+    fast.polls++;
+    fast.awaiting = true;
+    ds_TWR_initiate_internal(fast.peer);
+    fast.next = esp_timer_get_time() + 10000;
+    if (fast_tx_error) fast_end(false);
+}
+
+static void fast_rx(void)
+{
+    dwt_setrxtimeout(0);
+    if (dwt_rxenable(DWT_START_RX_IMMEDIATE) == DWT_ERROR) fast_end(false);
+}
+
+static void fast_begin(uint64_t p)
+{
+    unsigned code = (uint16_t)(p >> 16);
+    memset(&fast, 0, sizeof fast);
+    fast.epoch = tcp_protocol_connection_epoch();
+    fast.id = p >> 40;
+    fast.peer = (uint16_t)p;
+    fast.master = code < 20000;
+    fast.n = code / 1000 % 10;
+    fast.f = code / 100 % 10;
+    fast.timeout = (code % 100) * 10000;
+    const esp_timer_create_args_t args = {.callback = fast_tick, .name = "uwb_fast"};
+    if (fast.peer == uuid_addr || (!fast_timer && esp_timer_create(&args, &fast_timer) != ESP_OK) ||
+        esp_timer_start_periodic(fast_timer, 1000) != ESP_OK) {
+        fast_end(false);
+        return;
+    }
+    s_applied_uwb_status = fast.master ? UWB_STATUS_RANGING_MASTER : UWB_STATUS_RANGING_SLAVE;
+    s_active_ranging_channel = 4;
+    system_state_post(&(system_event_t){.id = SYS_EVT_UWB_MODE_APPLIED, .arg0 = s_applied_uwb_status}, 0);
+    if (fast.master) {
+        fast.deadline = esp_timer_get_time() + fast.timeout;
+        fast_poll();
+    } else {
+        fast_rx();
+        if (!fast.id) return;
+        fast.deadline = esp_timer_get_time() + 300000;
+        uwb_fast_report(fast.id, 2, 0);
+    }
+}
+
+static void fast_frame(unsigned len)
+{
+    if (len < 16 || len > RX_BUF_LEN || (rx_buffer[5] | rx_buffer[6] << 8) != uuid_addr ||
+        (rx_buffer[7] | rx_buffer[8] << 8) != fast.peer) {
+        fast_rx();
+        return;
+    }
+    int64_t now = esp_timer_get_time();
+    if (now >= fast.deadline) { fast_end(false); return; }
+    const uint8_t *op = rx_buffer + 10;
+    if (fast.master && len == sizeof(ds_TWR_response_msg) && !memcmp(op, "DSRS", 4) && fast.awaiting) {
+        fast.awaiting = false;
+        ds_TWR_final(fast.peer);
+    } else if (fast.master && len == sizeof(ds_done_msg) && !memcmp(op, "DSDN", 4) &&
+               rx_buffer[14] > fast.count && rx_buffer[14] <= fast.n) {
+        fast.count = rx_buffer[14];
+        fast.misses = 0;
+        fast.deadline = now + fast.timeout;
+        if (fast.count == fast.n) fast_end(true);
+        else if (fast.polls >= fast.n * fast.f) fast_end(false);
+        else fast_poll();
+        return;
+    } else if (!fast.master && len == sizeof(ds_TWR_poll_msg) && !memcmp(op, "DSPL", 4)) {
+        if (!fast.started) fast.deadline = now + fast.timeout;
+        fast.started = fast.awaiting = true;
+        poll_rx_ts = get_rx_timestamp_u64();
+        ds_TWR_respond(fast.peer);
+    } else if (!fast.master && fast.awaiting && len == sizeof(ds_final_msg) && !memcmp(op, "DSFI", 4)) {
+        fast.awaiting = false;
+        uint32 a, b, c;
+        final_msg_get_ts(rx_buffer + 14, &a);
+        final_msg_get_ts(rx_buffer + 18, &b);
+        final_msg_get_ts(rx_buffer + 22, &c);
+        uint32 tx = get_tx_timestamp_u64(), rx = get_rx_timestamp_u64();
+        double ra = b-a, rb = rx-tx, da = c-b, db = tx-(uint32)poll_rx_ts;
+        double total = ra+rb+da+db;
+        double tof = total > 0 ? (ra*rb-da*db)/total : 0;
+        float m = (int64_t)tof * DWT_TIME_UNITS * 299702547.0;
+        if (!isfinite(m) || m <= 0) { fast_rx(); return; }
+        fast.samples[fast.count++] = m;
+        fast.deadline = now + fast.timeout;
+        ds_TWR_send_done(fast.peer, fast.count);
+        // RESPONSE_EXPECTED automatically rearms RX. Do not stop the radio
+        // until the last DONE has had a chance to leave the transmitter.
+        if (fast.count == fast.n) fast.next = esp_timer_get_time() + 2000;
+    } else {
+        fast_rx();
+        return;
+    }
+    if (fast_tx_error) fast_end(!fast.master && fast.count == fast.n);
+}
+
+static void fast_event(int event)
+{
+    int64_t now = esp_timer_get_time();
+    if (fast.epoch != tcp_protocol_connection_epoch()) { fast_end(false); return; }
+    if (fast.count == fast.n) {
+        if (now >= fast.next) fast_end(true);
+        return;
+    }
+    if (now >= fast.deadline) { fast_end(false); return; }
+    if (event == UWB_FAST_TICK) {
+        if (fast.master && now >= fast.next) {
+            if (++fast.misses >= fast.f || fast.polls >= fast.n * fast.f) fast_end(false);
+            else fast_poll();
+        }
+        return;
+    }
+    if (event != IRQ_TRRIGER) return;
+    uint32 status = dwt_read32bitreg(SYS_STATUS_ID);
+    dwt_write32bitreg(SYS_STATUS_ID, status & (SYS_STATUS_ALL_RX_TO | SYS_STATUS_ALL_RX_ERR | SYS_STATUS_ALL_RX_GOOD | SYS_STATUS_TXFRS));
+    if (status == UINT32_MAX) fast_end(false);
+    else if (status & (SYS_STATUS_ALL_RX_TO | SYS_STATUS_ALL_RX_ERR)) {
+        dwt_forcetrxoff();
+        dwt_rxreset();
+        fast_rx();
+    } else if (status & SYS_STATUS_RXFCG) {
+        unsigned len = dwt_read32bitreg(RX_FINFO_ID) & RX_FINFO_RXFL_MASK_1023;
+        if (len <= RX_BUF_LEN) dwt_readrxdata(rx_buffer, len, 0);
+        fast_frame(len);
+    }
+    if (fast.id) port_EnableEXT_IRQ();
+}
+
 void dw1000_irq_trrigger_event_handler(void* arg, esp_event_base_t event_base, int32_t event_id, void* event_data)
 {
    
@@ -2024,6 +2205,10 @@ void dw1000_irq_trrigger_event_handler(void* arg, esp_event_base_t event_base, i
      * Ignore stale IRQ/RX/recovery/work events until an explicit init. */
     if (!s_uwb_radio_enabled && !uwb_event_allowed_while_disabled(event_id)) return;
 
+    if (fast.id && event_id != RESET_AND_REINIT_DW1000 && event_id != UWB_DEINIT_EVENT) {
+        fast_event(event_id);
+        return;
+    }
     switch (event_id) {
     case IRQ_TRRIGER:
 
@@ -2210,6 +2395,13 @@ void dw1000_irq_trrigger_event_handler(void* arg, esp_event_base_t event_base, i
             mode_command = (uint16_t)(mode_switch_request >> 16);
             mode_target_addr = (uint16_t)(mode_switch_request & 0xFFFF);
             requested_channel = uwb_request_get_channel(mode_switch_request);
+            if (uwb_fast_valid(mode_switch_request)) {
+                prepare_uwb_init_channel(mode_command < 20000 ? UWB_STATUS_RANGING_MASTER : UWB_STATUS_RANGING_SLAVE, 4);
+                uwb_dw1000_init();
+                if (s_uwb_radio_enabled) fast_begin(mode_switch_request);
+                else uwb_fast_report(mode_switch_request >> 40, mode_command < 20000 ? 4 : 5, 0);
+                break;
+            }
         } else if (s_broadcast_device) {
             mode_command = 2;
         }
@@ -2448,6 +2640,8 @@ void dss_ds_twr_start(uint16_t dst_addr){
 }
 
 void uwb_dw1000_stop_activity(void){
+    if (fast.id && fast_timer) (void)esp_timer_stop(fast_timer);
+    fast.id = 0;
     s_applied_uwb_status = UWB_STATUS_DISABLED;
     pause_time_sync_timer();
     if (!s_broadcast_device) s_time_broadcast_enabled = false;

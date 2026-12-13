@@ -100,6 +100,7 @@ static tcp_parse_result_t tcp_protocol_peek(const uint8_t *data, size_t length,
     }
     if (starts_with(data, length, AT_header, 4)) {
         if (length < 19U) return TCP_PARSE_NEED_MORE_DATA;
+        if (memcmp(data + 16, EAT_ender, 3) != 0) return TCP_PARSE_INVALID_BYTE;
         *frame_length = 19U;
         return TCP_PARSE_FRAME_READY;
     }

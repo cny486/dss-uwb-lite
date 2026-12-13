@@ -509,6 +509,15 @@ private:
     std::function<bool(int)> stationAvailable;
   };
 
+  QHash<QString,QString> fastSessions_, fastCapable_;
+  QSet<QString> fastParticipants_;
+  std::function<void(const QJsonObject&)> fastReceive_;
+  int fastSequence_ = 0;
+  bool fastScheduled_ = false;
+  bool runFastRound(const QVector<UwbDeviceEntry>&, const QVector<AutoUwbScheduleItem>&,
+                    const UwbSerialPairControl&, UwbAutoRunReport&,
+                    const std::function<void(int,const QString&)>&);
+
   struct AutoUwbRetryContext {
     QString senderIp;
     QString senderUuid;

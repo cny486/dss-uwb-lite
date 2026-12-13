@@ -377,6 +377,18 @@ void uwb_control(uint64_t para)
         return;
     }
     
+    if (command_code == 7 && !target_addr && !requested_channel && (para >> 40)) {
+        uwb_fast_report(para >> 40, 1, 0);
+        return;
+    }
+    if (uwb_fast_valid(para)) {
+        if (esp_event_post_to(dw1000_loop_handle, DW1000_EVENT_BASE, RESET_AND_REINIT_DW1000,
+                              &para, sizeof(para), pdMS_TO_TICKS(10)) != ESP_OK) {
+            uwb_fast_report(para >> 40, command_code < 20000 ? 4 : 5, 0);
+            system_state_post(&(system_event_t){.id = SYS_EVT_UWB_MODE_APPLIED, .arg0 = UWB_STATUS_IDLE}, 0);
+        }
+        return;
+    }
     switch (command_code) {
         case 0: // deinit uwb
             /* SWITCHING maps to the legacy DISABLED status. Always queue
