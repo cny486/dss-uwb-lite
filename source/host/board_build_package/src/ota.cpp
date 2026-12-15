@@ -27,7 +27,7 @@ bool SplitBackendServer::ota_send_step1(const std::string& ip, const OtaSession&
   {
     std::lock_guard<std::mutex> lk(map_mtx_);
     auto it = sensors_conns_.find(ip);
-    if (it!=sensors_conns_.end()) ok = send_all(it->second, pkt.data(), pkt.size());
+    if (it!=sensors_conns_.end() && ota_target_locked(ip, s)) ok = send_all(it->second, pkt.data(), pkt.size());
   }
   auto disp_of = [&](const std::string& pip){ std::string d=pip; std::lock_guard<std::mutex> lk(map_mtx_); auto it=sensors_meta_.find(pip); if (it!=sensors_meta_.end()){ std::string u6 = it->second.uuidSuffix(6); if (!u6.empty()) d=u6; } return d; };
   std::string disp = disp_of(ip);
@@ -62,7 +62,7 @@ bool SplitBackendServer::ota_send_packet(const std::string& ip, uint32_t pktInde
   if (n>0) payload.insert(payload.end(), s.bin.begin()+ (std::ptrdiff_t)offset, s.bin.begin() + (std::ptrdiff_t)(offset+n));
   payload.insert(payload.end(), {'E','O','O'});
   bool ok=false; {
-    std::lock_guard<std::mutex> lk(map_mtx_); auto it = sensors_conns_.find(ip); if (it!=sensors_conns_.end()) ok=send_all(it->second, payload.data(), payload.size()); }
+    std::lock_guard<std::mutex> lk(map_mtx_); auto it = sensors_conns_.find(ip); if (it!=sensors_conns_.end() && ota_target_locked(ip, s)) ok=send_all(it->second, payload.data(), payload.size()); }
   auto disp_of = [&](const std::string& pip){ std::string d=pip; std::lock_guard<std::mutex> lk(map_mtx_); auto it=sensors_meta_.find(pip); if (it!=sensors_meta_.end()){ std::string u6 = it->second.uuidSuffix(6); if (!u6.empty()) d=u6; } return d; };
   std::string disp = disp_of(ip);
   if (!ok) {
@@ -88,12 +88,12 @@ bool SplitBackendServer::ota_send_packet(const std::string& ip, uint32_t pktInde
   return true;
 }
 
-bool SplitBackendServer::ota_send_finish(const std::string& ip){
+bool SplitBackendServer::ota_send_finish(const std::string& ip, const OtaSession& s){
   std::vector<uint8_t> payload; payload.insert(payload.end(), {'O','T','A','\0'});
   payload.push_back(0xFF); payload.push_back(0xFF); payload.push_back(0xFF); payload.push_back(0xFF);
   payload.insert(payload.end(), {'E','O','O'});
   bool ok=false; {
-    std::lock_guard<std::mutex> lk(map_mtx_); auto it=sensors_conns_.find(ip); if (it!=sensors_conns_.end()) ok=send_all(it->second, payload.data(), payload.size()); }
+    std::lock_guard<std::mutex> lk(map_mtx_); auto it=sensors_conns_.find(ip); if (it!=sensors_conns_.end() && ota_target_locked(ip, s)) ok=send_all(it->second, payload.data(), payload.size()); }
   auto disp_of = [&](const std::string& pip){ std::string d=pip; std::lock_guard<std::mutex> lk(map_mtx_); auto it=sensors_meta_.find(pip); if (it!=sensors_meta_.end()){ std::string u6 = it->second.uuidSuffix(6); if (!u6.empty()) d=u6; } return d; };
   std::string disp = disp_of(ip);
   std::ostringstream oss; oss<<"[OTA] finish -> "<<disp<<(ok ? " send=ok" : " send=failed");
@@ -180,7 +180,7 @@ bool SplitBackendServer::try_handle_ota(const std::string& ip, const uint8_t* da
   if (req < sess.totalPackets){
     (void)ota_send_packet(ip, (uint32_t)req, sess);
   } else if (req == sess.totalPackets){
-    if (!sess.finalSent && ota_send_finish(ip)) {
+    if (!sess.finalSent && ota_send_finish(ip, sess)) {
       std::lock_guard<std::mutex> lk(ota_mtx_);
       auto it=ota_sessions_.find(ip); if (it!=ota_sessions_.end()) it->second.finalSent=true;
     }

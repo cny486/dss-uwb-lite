@@ -131,6 +131,8 @@ add_executable(ui_form_app
   recovery/client/uploadrecoverypage.cpp
   recovery/shared/deviceqrparser.cpp
   src/TunnelPages.cpp
+  src/RobotNavigation.cpp
+  src/NavigationDialog.cpp
   src/DeviceSettingsPanel.cpp
   src/UwbParallelScheduler.cpp
   src/UwbPageOps.cpp

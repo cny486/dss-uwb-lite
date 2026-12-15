@@ -1292,6 +1292,12 @@ void SplitBackendServer::parse_fast(const std::string& ip,uint64_t session,const
 
 void SplitBackendServer::rx_handle_sensors_bytes(const std::string& ip, uint64_t session_id, const uint8_t* data, size_t len){
   SlidingByteBuffer buf;
+  std::vector<uint8_t> imuTail;
+  auto commitBuffer = [&] {
+    buf.append(imuTail.data(), imuTail.size());
+    imuTail.clear();
+    sensors_rxbufs_[ip][session_id] = std::move(buf);
+  };
   size_t frames_extracted = 0;
   size_t consumed = 0;
   bool bufferCommitted = false;
@@ -1330,6 +1336,46 @@ void SplitBackendServer::rx_handle_sensors_bytes(const std::string& ip, uint64_t
       ntp_ok_before = meta.ntpOk();
     }
 
+    // Extract fixed-length IMU frames before legacy scanners see binary sample bytes.
+    const auto extractImu = [&](size_t start) {
+      const bool sample = buf[start + 3] == 'D';
+      const size_t length = sample ? 33 : 10;
+      if (buf.size() - start < length) {
+        imuTail = buf.slice(start, buf.size()-start);
+        buf.erase_active(start, imuTail.size());
+        return true;
+      }
+      const auto end = start + length;
+      if (buf[end-3] != 'E' || buf[end-2] != 'O' || buf[end-1] != 'F') return false;
+      const auto be = [&](size_t pos, size_t count) {
+        uint64_t value = 0;
+        while (count--) value = (value << 8) | buf[start + pos++];
+        return value;
+      };
+      auto ev = simple_json::object();
+      ev["kind"] = "event";
+      ev["event"] = sample ? "imu_sample" : "imu_status";
+      auto& body = ev["data"] = simple_json::object();
+      body["ip"] = ip;
+      if (sample) {
+        body["seq"] = static_cast<double>(be(4,4));
+        body["time_us"] = std::to_string(be(8,8));
+        size_t pos = 16;
+        for (const char* key : {"ax","ay","az","gx","gy","gz","temp"}) {
+          body[key] = static_cast<int>(static_cast<int16_t>(be(pos,2)));
+          pos += 2;
+        }
+      } else {
+        const int hz = static_cast<int>(be(5,2));
+        if (buf[start+4] > 3 || (hz && hz != 10 && hz != 20 && hz != 50 && hz != 100 && hz != 200)) return false;
+        body["status"] = static_cast<int>(buf[start+4]);
+        body["hz"] = hz;
+      }
+      buf.erase_active(start, length);
+      if (current_sensor_session(ip) == session_id) push_event(ev);
+      return true;
+    };
+
     // The manifest protocol is a framed byte stream.  Consume it before the
     // legacy UUID/DAT scanners so an SD frame can never be mistaken for a
     // normal telemetry packet.
@@ -1337,6 +1383,12 @@ void SplitBackendServer::rx_handle_sensors_bytes(const std::string& ip, uint64_t
     size_t sdScan = 0;
     while (true) {
       const size_t sdStart = find_bytes(buf, sdScan, "SD", 2);
+      const size_t imu = find_bytes(buf, sdScan, "IMU", 3);
+      if (imu < sdStart && imu + 4 <= buf.size()) {
+        const bool known = buf[imu+3] == 'D' || buf[imu+3] == 'S';
+        sdScan = known && extractImu(imu) ? imu : imu + 1;
+        continue;
+      }
       if (sdStart == std::string::npos) break;
       std::vector<uint8_t> protocolBytes(buf.bytes.begin() + static_cast<std::ptrdiff_t>(buf.offset + sdStart),
                                          buf.bytes.begin() + static_cast<std::ptrdiff_t>(buf.offset + buf.size()));
@@ -1382,7 +1434,7 @@ void SplitBackendServer::rx_handle_sensors_bytes(const std::string& ip, uint64_t
     if (waitingForSdProtocolFrame) {
       buf.compact_if_needed();
       std::lock_guard<std::mutex> lk(map_mtx_);
-      sensors_rxbufs_[ip][session_id] = std::move(buf);
+      commitBuffer();
       return;
     }
 
@@ -1413,7 +1465,7 @@ void SplitBackendServer::rx_handle_sensors_bytes(const std::string& ip, uint64_t
         if (est == std::string::npos && buf.size() - start < 32) {
           buf.compact_if_needed();
           std::lock_guard<std::mutex> lk(map_mtx_);
-          sensors_rxbufs_[ip][session_id] = std::move(buf);
+          commitBuffer();
           return;
         }
         if (est == std::string::npos || est - start >= 32 ||
@@ -1460,7 +1512,7 @@ void SplitBackendServer::rx_handle_sensors_bytes(const std::string& ip, uint64_t
       buf.compact_if_needed();
       {
         std::lock_guard<std::mutex> lk(map_mtx_);
-        sensors_rxbufs_[ip][session_id] = std::move(buf);
+        commitBuffer();
       }
       return;
     }
@@ -1571,7 +1623,7 @@ void SplitBackendServer::rx_handle_sensors_bytes(const std::string& ip, uint64_t
     if (waitingForSts3Frame) {
       buf.compact_if_needed();
       std::lock_guard<std::mutex> lk(map_mtx_);
-      sensors_rxbufs_[ip][session_id] = std::move(buf);
+      commitBuffer();
       return;
     }
 
@@ -1663,7 +1715,7 @@ void SplitBackendServer::rx_handle_sensors_bytes(const std::string& ip, uint64_t
     if (waitingForSlpcFrame) {
       buf.compact_if_needed();
       std::lock_guard<std::mutex> lk(map_mtx_);
-      sensors_rxbufs_[ip][session_id] = std::move(buf);
+      commitBuffer();
       return;
     }
 
@@ -2289,7 +2341,7 @@ void SplitBackendServer::rx_handle_sensors_bytes(const std::string& ip, uint64_t
 
     {
       std::lock_guard<std::mutex> lk(map_mtx_);
-      sensors_rxbufs_[ip][session_id] = std::move(buf);
+      commitBuffer();
       if (frames_extracted > 0) {
         auto &meta = sensors_meta_[ip];
         for (size_t i = 0; i < frames_extracted; ++i) meta.incDatFrame();
@@ -2347,7 +2399,7 @@ void SplitBackendServer::rx_handle_sensors_bytes(const std::string& ip, uint64_t
         if (consumed > 0) buf.consume(consumed);
         buf.compact_if_needed();
         std::lock_guard<std::mutex> lk(map_mtx_);
-        sensors_rxbufs_[ip][session_id] = std::move(buf);
+        commitBuffer();
         auto &meta = sensors_meta_[ip];
         for (size_t i = 0; i < frames_extracted; ++i) meta.incDatFrame();
       } catch(...) { sb::Logger::error("[rx_handle_sensors_bytes] failed to preserve parser buffer"); }
@@ -2361,7 +2413,7 @@ void SplitBackendServer::rx_handle_sensors_bytes(const std::string& ip, uint64_t
         if (consumed > 0) buf.consume(consumed);
         buf.compact_if_needed();
         std::lock_guard<std::mutex> lk(map_mtx_);
-        sensors_rxbufs_[ip][session_id] = std::move(buf);
+        commitBuffer();
         auto &meta = sensors_meta_[ip];
         for (size_t i = 0; i < frames_extracted; ++i) meta.incDatFrame();
       } catch(...) { sb::Logger::error("[rx_handle_sensors_bytes] failed to preserve parser buffer"); }

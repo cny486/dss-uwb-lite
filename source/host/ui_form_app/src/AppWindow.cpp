@@ -10849,7 +10849,8 @@ void AppWindow::triggerOtaSdFlashForTargets(const QStringList& targets, int slot
   flashProgress_->show();
   flashProgress_->raise();
 
-  if (useBroadcastRequest) {
+  // Project OTA must carry one verified identity per request.
+  if (useBroadcastRequest && projectId_.isEmpty()) {
     QJsonArray targetArray;
     for (const auto& ip : targets) targetArray.push_back(ip);
     QJsonObject p;
@@ -10942,6 +10943,10 @@ void AppWindow::onOtaFlashClicked(){
     else { const QString ip = pickTargetIp(); if (!ip.isEmpty()) targets << ip; }
   }
   if (targets.isEmpty()){ QMessageBox::information(this, QStringLiteral("无匹配设备"), QStringLiteral("没有可发送的目标")); return; }
+  if (!projectId_.isEmpty()) {
+    triggerOtaSdFlashForTargets(targets, slot, false);
+    return;
+  }
   // 先确保 UI 进度有每个目标的行
   for (const auto& ip : targets){ const QString disp = ip_uuid_suffix_.value(ip, ip); if (otaDlg_) otaDlg_->ensureTarget(ip, disp); }
   if (q == QMessageBox::Yes){
@@ -12866,6 +12871,12 @@ void AppWindow::sendJson(const QJsonObject& original){
   QJsonObject o=original;
   const auto action=o["action"].toString();
   if(!projectRoot_.isEmpty() && !projectReady_ && action!="set_project_scope" && action!="hello" && action!="list_devices" && action!="status_snapshot" && action!="set_options")return;
+  if (!projectId_.isEmpty() && (action == "ota_start" || action == "ota_sd_flash")) {
+    auto params = o["params"].toObject();
+    const auto ip = params["ip"].toString();
+    params["target_identity"] = action == "ota_start" ? uploadIdentities_.value(ip) : tunnelKeyForIp(ip);
+    o["params"] = params;
+  }
   if(!projectEpoch_.isEmpty())o["scope_epoch"]=projectEpoch_;
   if (!sock_) return;
   const QString debounceKey = requestDebounceKey(o);
@@ -14599,6 +14610,32 @@ void AppWindow::processPendingSocketMessages(){
         }
         continue;
       }
+      if (ev == "imu_status" || ev == "imu_sample") {
+        const auto data = o.value("data").toObject();
+        const auto ip = data.value("ip").toString();
+        const auto key = tunnelKeysByIp_.value(ip);
+        if (ip.isEmpty() || tunnelOnlineIps_.value(key) != ip || tunnelKeyForIp(ip) != key ||
+            tunnelDevices_.value(key).role != TunnelRole::Robot) continue;
+        auto& state = robotImu_[key];
+        if (ev == "imu_sample") {
+          state.sample = data;
+          state.received = QDateTime::currentMSecsSinceEpoch();
+          auto nav = navigation_.find(key);
+          if (nav != navigation_.end() && !tunnelConflictingKeys_.contains(key) && projectAllows(ip) &&
+              !tunnelOtaBusy(key) && !tunnelUuidUpdates_.contains(ip) &&
+              (nav->active() || (!state.deadline && state.hz == nav->rate)))
+            nav->sample(data, state.received);
+          if (state.hz == 0) state.hz = -1;
+        } else {
+          const int hz = data.value("hz").toInt();
+          if (state.deadline && data.value("status").toInt() == 0 && hz != state.pendingHz) continue;
+          state.deadline = 0;
+          state.hz = hz;
+          const QStringList errors{QString(),tr("参数错误"),tr("传感器故障"),tr("资源不足")};
+          state.error = errors.value(data.value("status").toInt(),tr("未知错误"));
+        }
+        continue;
+      }
       if (ev == QStringLiteral("ir_wakeup_result")) {
         const QJsonObject data = o.value(QStringLiteral("data")).toObject();
         const QString text = data.value(QStringLiteral("message")).toString();
@@ -15952,6 +15989,27 @@ void AppWindow::processPendingSocketMessages(){
         continue;
       }
       if (responseId.startsWith(QStringLiteral("tunnel-set-uuid-"))) handleTunnelUuidResponse(o);
+      const auto otaFailureReason = [&]() {
+        const auto error = o.value("error").toObject();
+        const auto reason = error.value("message").toString(error.value("code").toString());
+        if (reason == "project scope denied") return tr("工程拒绝请求，请重新同步工程并核对设备身份和地址冲突");
+        if (reason == "ota_step1_send_failed") return tr("启动命令发送失败，请检查设备连接");
+        return reason.isEmpty() ? tr("后端未确认目标设备") : reason;
+      };
+      const QString startPrefix = QStringLiteral("ui-ota-start-");
+      const QString retryPrefix = QStringLiteral("ui-ota-resend-");
+      if (responseId.startsWith(startPrefix) || responseId.startsWith(retryPrefix)) {
+        const auto ip = responseId.mid(responseId.startsWith(startPrefix) ? startPrefix.size() : retryPrefix.size());
+        if (o.value("status").toString() != "ok" && otaActiveBatchTargets_.removeAll(ip)) {
+          const auto message = tr("上传失败：%1").arg(otaFailureReason());
+          setTunnelOtaState(ip, QStringLiteral("failed"), message);
+          if (otaDlg_) otaDlg_->setStatus(ip, message);
+          appendLog(QStringLiteral("[OTA] %1: %2").arg(ip, message));
+          refreshOtaOverallProgress();
+          if (!otaPendingBatchTargets_.isEmpty()) startNextOtaUploadBatch();
+        }
+        continue;
+      }
       if (flashRequests_.contains(responseId)) {
         const auto targets = flashRequests_.take(responseId);
         const auto result = o.value("result").toObject();
@@ -15963,7 +16021,7 @@ void AppWindow::processPendingSocketMessages(){
           }
           if (tunnelOtaPhases_.value(tunnelOtaUuidsByIp_.value(ip)) != "flashing") continue;
           if (o.value("status").toString() != "ok" || !sent)
-            setTunnelOtaState(ip, QStringLiteral("failed"), tr("烧录请求失败或目标不符，请核对版本"));
+            setTunnelOtaState(ip, QStringLiteral("failed"), tr("烧录请求失败：%1").arg(otaFailureReason()));
           else setTunnelOtaState(ip, {}, tr("后端已受理，等待重连核对版本"));
         }
       }

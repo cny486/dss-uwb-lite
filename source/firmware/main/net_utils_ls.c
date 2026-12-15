@@ -404,8 +404,11 @@ void tcp_data_queue_release(TCP_data_queue *queue, size_t offset)
     xSemaphoreGive(queue->mutex);
 }
 
+#include "tcp_protocol.h"
+
 static bool tcp_data_queue_commit_internal(TCP_data_queue *queue, size_t offset,
-                           size_t length, bool high_priority, bool upload_abort_alert)
+                           size_t length, bool high_priority, bool upload_abort_alert,
+                           const uint32_t *session)
 {
     if (!queue) return false;
     xSemaphoreTake(queue->mutex, portMAX_DELAY);
@@ -414,6 +417,7 @@ static bool tcp_data_queue_commit_internal(TCP_data_queue *queue, size_t offset,
     if (r && r->state == TCP_RING_RESERVED && length == r->length) {
         TCP_packet packet = {
             .upload_abort_alert = upload_abort_alert,
+            .session_bound = session != NULL, .epoch = session ? *session : 0,
             .offset = offset, .length = length,
             .enqueue_call_time_us = esp_timer_get_time(),
             .enqueue_done_time_us = esp_timer_get_time(),
@@ -430,7 +434,7 @@ static bool tcp_data_queue_commit_internal(TCP_data_queue *queue, size_t offset,
 bool tcp_data_queue_commit(TCP_data_queue *queue, size_t offset,
                            size_t length, bool high_priority)
 {
-    return tcp_data_queue_commit_internal(queue, offset, length, high_priority, false);
+    return tcp_data_queue_commit_internal(queue, offset, length, high_priority, false, NULL);
 }
 
 static void tcp_queue_pending_upload_alert(TCP_data_queue *queue)
@@ -444,7 +448,7 @@ static void tcp_queue_pending_upload_alert(TCP_data_queue *queue)
     size_t offset;
     if (!tcp_data_queue_acquire(queue, sizeof(alert), &offset, 0)) return;
     if (tcp_data_queue_write(queue, offset, 0, alert, sizeof(alert)) &&
-        tcp_data_queue_commit_internal(queue, offset, sizeof(alert), true, true)) {
+        tcp_data_queue_commit_internal(queue, offset, sizeof(alert), true, true, NULL)) {
         atomic_store(&s_upload_abort_alert, 2);
     } else {
         tcp_data_queue_release(queue, offset);
@@ -1159,7 +1163,14 @@ void tcp_reciever_task(void *parm)
 }
 
 // Send a complete application packet. TCP send() may accept only a prefix.
-static bool tcp_send_all(int active_socket, const uint8_t *data, size_t length)
+// Checked under TCP_semaphore, including retries and ring wrap-around.
+static bool packet_current(const TCP_packet *packet, int fd)
+{
+    return !packet->session_bound || (fd == sock && tcp_module_is_connected() &&
+            packet->epoch == tcp_protocol_connection_epoch());
+}
+
+static bool tcp_send_all(int active_socket, const uint8_t *data, size_t length, const TCP_packet *packet)
 {
     const TickType_t retry_delay = pdMS_TO_TICKS(10U);
     const int64_t no_progress_timeout_ms = 0; /* Zero: retry backpressure without a deadline. */
@@ -1184,6 +1195,10 @@ static bool tcp_send_all(int active_socket, const uint8_t *data, size_t length)
 #if SD_TX_DIAGNOSTICS_ENABLED
         sd_tx_diag_send_enter(active_socket, length - sent_total, send_flags);
 #endif
+        if (!packet_current(packet, active_socket)) {
+            xSemaphoreGive(TCP_semaphore);
+            return false;
+        }
         int sent = send(active_socket, data + sent_total,
                         length - sent_total, send_flags);
         int send_errno = sent < 0 ? errno : 0;
@@ -1276,9 +1291,9 @@ static bool tcp_send_one_queued_packet(TCP_data_queue *queue,
 #endif
         size_t first = queue->ring.capacity - packet.offset;
         if (first > packet.length) first = packet.length;
-        sent_ok = tcp_send_all(active_socket, queue->buffer_pool + packet.offset, first);
+        sent_ok = tcp_send_all(active_socket, queue->buffer_pool + packet.offset, first, &packet);
         if (sent_ok && packet.length > first)
-            sent_ok = tcp_send_all(active_socket, queue->buffer_pool, packet.length - first);
+            sent_ok = tcp_send_all(active_socket, queue->buffer_pool, packet.length - first, &packet);
 #if TCP_SEND_TRACE_ENABLED
         send_us = esp_timer_get_time() - send_start_us;
 #endif
@@ -1289,7 +1304,7 @@ static bool tcp_send_one_queued_packet(TCP_data_queue *queue,
             sd_tx_diag_stage(SD_DIAG_TX, "shutdown");
 #endif
             xSemaphoreTake(TCP_semaphore, portMAX_DELAY);
-            shutdown(active_socket, SHUT_RDWR);
+            if (packet_current(&packet, active_socket)) shutdown(active_socket, SHUT_RDWR);
             xSemaphoreGive(TCP_semaphore);
         }
     } else {
@@ -1350,7 +1365,7 @@ void TCP_send_response_task(void *parm)
 }
  
 static int tcp_queue_copy(TCP_data_queue **head, const void *data,
-                          size_t size_of_data, bool high_priority)
+                          size_t size_of_data, bool high_priority, const uint32_t *session)
 {
     if (head == NULL || *head == NULL || data == NULL || size_of_data == 0) {
         return 0;
@@ -1359,7 +1374,7 @@ static int tcp_queue_copy(TCP_data_queue **head, const void *data,
     size_t offset;
     if (!tcp_data_queue_acquire(queue, size_of_data, &offset, 0)) return 0;
     if (tcp_data_queue_write(queue, offset, 0, data, size_of_data) &&
-        tcp_data_queue_commit(queue, offset, size_of_data, high_priority)) {
+        tcp_data_queue_commit_internal(queue, offset, size_of_data, high_priority, false, session)) {
         tcp_module_notify_tx();
         return 1;
     }
@@ -1367,10 +1382,15 @@ static int tcp_queue_copy(TCP_data_queue **head, const void *data,
     return 0;
 }
 
+bool tcp_queue_session_frame(const void *data, size_t length, uint32_t epoch)
+{
+    return tcp_queue_copy(&tcp_outgoing_queue, data, length, false, &epoch);
+}
+
 int add_to_tcp_queue(TCP_data_queue **head, const void *data, int size_of_data)
 {
     return size_of_data > 0
-               ? tcp_queue_copy(head, data, (size_t)size_of_data, false)
+               ? tcp_queue_copy(head, data, (size_t)size_of_data, false, NULL)
                : 0;
 }
 
@@ -1378,7 +1398,7 @@ void add_high_priority_to_tcp_queue(TCP_data_queue **head, const void *data,
                                     int size_of_data)
 {
     if (size_of_data > 0) {
-        (void)tcp_queue_copy(head, data, (size_t)size_of_data, true);
+        (void)tcp_queue_copy(head, data, (size_t)size_of_data, true, NULL);
     }
 }
 

@@ -2565,7 +2565,14 @@ void SplitBackendServer::handle_control_client(SOCKET s){
         std::lock_guard<std::mutex> guard(map_mtx_);
         if(action!="hello" && action!="delivery_ack" && action!="list_devices" && action!="status_snapshot" && action!="get_uwb_range_logging" && action!="query_sensor_battery") {
           if((!scope_id_.empty() || req.contains("scope_epoch")) && (!req.contains("scope_epoch") || req["scope_epoch"].as_string()!=scope_epoch_))reject=true;
-          if(!scope_id_.empty() && action!="send_raw" && action!="send_sensor_at_command" && action!="set_uwb_calibration_mode" && action!="uwb_calibration_update" && action!="set_options" && action!="set_uwb_range_logging")reject=true;
+          if (!scope_id_.empty() && (action=="ota_start" || action=="ota_sd_flash")) {
+            const auto& p = req["params"];
+            OtaSession target;
+            target.projectEpoch = scope_epoch_;
+            if (p.contains("target_identity") && p["target_identity"].is_string())
+              target.targetIdentity = p["target_identity"].as_string();
+            if (!p.contains("ip") || !p["ip"].is_string() || !ota_target_locked(p["ip"].as_string(), target)) reject=true;
+          } else if(!scope_id_.empty() && action!="send_raw" && action!="send_sensor_at_command" && action!="set_uwb_calibration_mode" && action!="uwb_calibration_update" && action!="set_options" && action!="set_uwb_range_logging")reject=true;
           if(!scope_id_.empty() && action=="uwb_calibration_update"){
             const auto& params=req["params"];
             if(!params.contains("uuid6") || !params.contains("source_uuid6") || !scope_member_locked({},std::strtoul(params["uuid6"].as_string().c_str(),nullptr,16)) || !scope_member_locked({},std::strtoul(params["source_uuid6"].as_string().c_str(),nullptr,16)))reject=true;
@@ -5858,6 +5865,17 @@ void SplitBackendServer::act_set_options(const std::string& id, const simple_jso
 }
 
 // ---- OTA UI actions ----
+// Caller holds map_mtx_; recheck on every send, including watchdog retries.
+bool SplitBackendServer::ota_target_locked(const std::string& ip, const OtaSession& session) {
+  if (scope_id_.empty()) return session.targetIdentity.empty();
+  if (session.projectEpoch != scope_epoch_ || session.targetIdentity.empty() || ip.empty()) return false;
+  const auto meta = sensors_meta_.find(ip);
+  if (meta == sensors_meta_.end() || !meta->second.hasUuid() ||
+      uuid_display_text_from_full_hex(meta->second.uuidFull()) != session.targetIdentity) return false;
+  const auto suffix = meta->second.uuidSuffix(6);
+  return suffix.size() == 6 && scope_member_locked(ip, std::strtoul(suffix.c_str(), nullptr, 16));
+}
+
 void SplitBackendServer::act_ota_start(const std::string& id, const simple_json::Value& params){
   // params: ip, firmware_b64, packet_size, slot(1-5), command(optional)
   try{
@@ -5881,10 +5899,23 @@ void SplitBackendServer::act_ota_start(const std::string& id, const simple_json:
     const size_t dataCap = s.chunk > overhead ? (s.chunk - overhead) : 1;
     s.totalPackets = (uint32_t)((s.bin.size() + dataCap - 1) / dataCap);
     {
+      std::lock_guard<std::mutex> guard(map_mtx_);
+      if (!scope_id_.empty()) {
+        if (remapped || ip != requestedIp) throw std::invalid_argument("OTA target changed");
+        s.projectEpoch = scope_epoch_;
+        s.targetIdentity = params["target_identity"].as_string();
+        if (!ota_target_locked(ip, s)) throw std::invalid_argument("OTA identity changed");
+      }
+    }
+    {
       std::lock_guard<std::mutex> lk(ota_mtx_);
       ota_sessions_[ip] = s;
     }
     const bool step1Sent = ota_send_step1(ip, s);
+    if (!step1Sent) {
+      std::lock_guard<std::mutex> lk(ota_mtx_);
+      ota_sessions_.erase(ip);
+    }
     // respond ok
     simple_json::Value resp = simple_json::object();
     resp["kind"]="response"; resp["id"]=id; resp["status"]=step1Sent ? "ok" : "error";
@@ -5980,11 +6011,25 @@ void SplitBackendServer::act_ota_sd_flash(const std::string& id, const simple_js
     if (slot < 1 || slot > 5) slot = 1;
     OtaSession s; s.bin.clear(); s.totalPackets=0; s.chunk=4096; s.sd_slot=(uint8_t)slot; s.step1_code_base=0x06; s.finalSent=false;
     {
+      std::lock_guard<std::mutex> guard(map_mtx_);
+      if (!scope_id_.empty()) {
+        if (remapped || ip != requestedIp) throw std::invalid_argument("OTA target changed");
+        s.projectEpoch = scope_epoch_;
+        s.targetIdentity = params["target_identity"].as_string();
+        if (!ota_target_locked(ip, s)) throw std::invalid_argument("OTA identity changed");
+      }
+    }
+    {
       std::lock_guard<std::mutex> lk(ota_mtx_);
       ota_sessions_[ip] = s;
     }
-    ota_send_step1(ip, s);
-    simple_json::Value resp = simple_json::object(); resp["kind"]="response"; resp["id"]=id; resp["status"]="ok";
+    const bool sent = ota_send_step1(ip, s);
+    if (!sent) {
+      std::lock_guard<std::mutex> lk(ota_mtx_);
+      ota_sessions_.erase(ip);
+    }
+    simple_json::Value resp = simple_json::object(); resp["kind"]="response"; resp["id"]=id; resp["status"]=sent ? "ok" : "error";
+    if (!sent) { resp["error"] = simple_json::object(); resp["error"]["code"] = "ota_step1_send_failed"; }
     simple_json::Value r = simple_json::object(); r["ip"]=ip; r["requested_ip"]=requestedIp; r["remapped"]=remapped; if (!uuidSuffix.empty()) r["uuid_suffix"]=uuidSuffix; resp["result"]=r;
     std::lock_guard<std::mutex> lk(ctrl_mtx_); if (ctrl_client_!=INVALID_SOCKET) send_json(ctrl_client_, resp);
   }catch(...){

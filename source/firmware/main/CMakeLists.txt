@@ -2,6 +2,6 @@ idf_component_register(SRCS "device_status.c" "system_state.c" "sync_test.c" "cp
                     INCLUDE_DIRS "."
                     REQUIRES BSP Middlewares esp_wifi nvs_flash esp_https_ota fatfs esp_adc app_update spi_flash esp_driver_gptimer esp_driver_i2c esp_driver_uart esp_driver_rmt esp_driver_gpio esp_driver_spi
                     )
-target_sources(${COMPONENT_LIB} PRIVATE "sd_tx_diagnostics.c")
+target_sources(${COMPONENT_LIB} PRIVATE "sd_tx_diagnostics.c" "imu.c")
 
 

@@ -85,12 +85,14 @@ void AppWindow::installFusionOperations() {
     }
     const auto device=tunnelDevices_.constFind(key);
     const auto fix=tunnelFixes_.constFind(key);
-    if (localPoint && (history || device==tunnelDevices_.cend() || (!device->confirmed && fix==tunnelFixes_.cend()))) return;
+    const auto navigation=navigation_.constFind(key);
+    const bool liveNav=!history && navigation!=navigation_.cend() && navigation->active() && device!=tunnelDevices_.cend() && device->role==TunnelRole::Robot;
+    if (localPoint && (history || device==tunnelDevices_.cend() || (!liveNav && !device->confirmed && fix==tunnelFixes_.cend()))) return;
     if (!history && device!=tunnelDevices_.cend()) {
       const bool initial=device->role==TunnelRole::InitialAnchor;
       const bool robot=device->role==TunnelRole::Robot;
       if (localPoint) {
-        const auto pos=device->confirmed?device->position:fix->position;
+        const auto pos=liveNav?navigation->displayed():device->confirmed?device->position:fix->position;
         point["x"]=pos.x(); point["y"]=pos.y(); point["z"]=device->height;
       }
       point["initial"]=initial;
@@ -99,7 +101,8 @@ void AppWindow::installFusionOperations() {
       else if (fix!=tunnelFixes_.cend()) point["updatedMs"]=fix->updatedMs;
       if (robot) {
         point["role"]="robot";
-        point["stale"]=QDateTime::currentMSecsSinceEpoch()-point["updatedMs"].toInteger()>15000;
+        if(liveNav) point["updatedMs"]=(navigation->debug?navigation->received:navigation->lastGood);
+        point["stale"]=liveNav?!navigation->fresh(QDateTime::currentMSecsSinceEpoch()):QDateTime::currentMSecsSinceEpoch()-point["updatedMs"].toInteger()>15000;
       } else if (device->role==TunnelRole::AdvancingAnchor) {
         point["role"]=device->confirmed?"station":"candidate";
         point["coordinateSource"]="advancing";
@@ -201,10 +204,29 @@ void AppWindow::installFusionOperations() {
     QSettings(workSettings(),QSettings::IniFormat).setValue("Fusion/width",width->value());
     if(auto* box=findChild<QDoubleSpinBox*>("fusionSettingsWidth"))box->setValue(width->value());
   });
+  auto* imuOnly=new QPushButton(tr("不可信定位 DEBUG · 仅 IMU"));
+  imuOnly->setCheckable(true);
+  imuOnly->setStyleSheet("QPushButton:checked {background:#ad5005;color:white;}");
+  imuOnly->setToolTip(tr("所有机器狗仅展示独立惯性推算，不使用 UWB 纠偏，不限制漂移；仅供调试"));
+  grid->addWidget(imuOnly,0,0,Qt::AlignRight|Qt::AlignBottom);
+  connect(imuOnly,&QPushButton::toggled,this,[this](bool on){
+    imuDebug_=on;
+    for(auto& n:navigation_) n.debug=on;
+    showFusionLocalMap(); renderTunnelMap(true);
+  });
+  connect(this,&AppWindow::workspaceChanged,imuOnly,[imuOnly]{imuOnly->setChecked(false);});
   auto* project=new QPushButton(tr("自由模式"));project->setObjectName("projectShortcut");row->addWidget(project);
   connect(project,&QPushButton::clicked,this,[this]{if(auto* page=tunnelTabs_->findChild<QWidget*>("fusionScanPage"))tunnelTabs_->setCurrentWidget(page);});
   view->beginNewMeasurementSession(workRoot().toStdString());
   auto* menu=view->findChild<QPushButton*>("fusionMore")->menu();
+  menu->addAction(tr("机器狗 · IMU 标定与融合定位"),this,[this]{
+    QStringList keys;
+    for(const auto& key:tunnelOnlineIps_.keys()) if(tunnelDevices_.value(key).role==TunnelRole::Robot && !tunnelConflictingKeys_.contains(key)) keys<<key;
+    keys.sort();
+    if(keys.isEmpty()){QMessageBox::information(this,tr("IMU 标定"),tr("请先连接机器狗并设置设备角色。"));return;}
+    const auto selected=keys.size()==1?keys.first():QInputDialog::getItem(this,tr("IMU 标定"),tr("选择机器狗"),keys,0,false);
+    if(!selected.isEmpty()) openNavigation(selected);
+  });
   menu->addAction(tr("返回实时平面图"),this,&AppWindow::showFusionLocalMap);
   menu->addAction(tr("保存当前定位快照"),view,[view]{view->archiveFusionMap();});
   installFusionStations(ops);
@@ -225,12 +247,19 @@ void AppWindow::syncFusionMap(){
   auto keys=tunnelDevices_.keys();keys.sort();
   for(const auto& key:keys){
     const auto d=tunnelDevices_.value(key);const auto fix=tunnelFixes_.constFind(key);
-    if((!d.confirmed && fix==tunnelFixes_.cend())||tunnelConflictingKeys_.contains(key))continue;
+    const auto nav=navigation_.constFind(key);
+    const bool navigating=d.role==TunnelRole::Robot && nav!=navigation_.cend() && nav->active();
+    if(imuDebug_ && d.role==TunnelRole::Robot && !navigating) continue;
+    if((!navigating && !d.confirmed && fix==tunnelFixes_.cend())||tunnelConflictingKeys_.contains(key))continue;
     bool ok=false;const auto uuid=key.right(6).toUpper();const auto addr=uuid.toUInt(&ok,16);if(!ok)continue;
     states.insert(uuid, fusionDeviceState(false, tunnelOnlineIps_.contains(key)));
-    const auto pos=d.confirmed?d.position:fix->position;
+    const auto pos=navigating?nav->displayed():d.confirmed?d.position:fix->position;
     const bool robot=d.role==TunnelRole::Robot;
     QJsonObject item{{"uuid",uuid},{"x",pos.x()},{"y",pos.y()},{"z",d.height},{"confirmed",d.confirmed},{"robot",robot},{"stale",robot&&fix!=tunnelFixes_.cend()&&QDateTime::currentMSecsSinceEpoch()-fix->updatedMs>15000}};
+    if(navigating) {
+      item["stale"]=!nav->fresh(QDateTime::currentMSecsSinceEpoch());
+      item["updatedMs"]=(nav->debug?nav->received:nav->lastGood);
+    }
     if(d.confirmed&&!robot){anchors.append(item);xyz.emplace_back(pos.x(),pos.y(),d.height);addresses.push_back(addr);}
     if(d.role!=TunnelRole::InitialAnchor)points.append(item);
   }

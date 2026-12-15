@@ -373,6 +373,16 @@ void AppWindow::initializeTunnelPages()
   connect(tunnelTrackingTimer_, &QTimer::timeout, this, &AppWindow::runTunnelRound);
 
   installFusionOperations();
+  imuOverlay_ = new QLabel(tunnelMapPage_);
+  imuOverlay_->setTextFormat(Qt::PlainText);
+  imuOverlay_->setAttribute(Qt::WA_TransparentForMouseEvents);
+  imuOverlay_->setStyleSheet("color:#163851;background:#f2f8ff;border:1px solid #91b5ce;border-radius:6px;padding:8px;");
+  mapLayout->addWidget(imuOverlay_,0,0,Qt::AlignRight|Qt::AlignVCenter);
+  imuOverlay_->hide();
+  auto* imuTimer = new QTimer(this);
+  connect(imuTimer,&QTimer::timeout,this,&AppWindow::refreshRobotImu);
+  imuTimer->start(100);
+  connect(this,&AppWindow::workspaceChanged,this,[this]{navigation_.clear(); robotImu_.clear(); imuOverlay_->hide();});
   auto* refresh = new QTimer(this);
   refresh->setInterval(1000);
   connect(refresh, &QTimer::timeout, this, [this] {
@@ -689,6 +699,50 @@ void AppWindow::createTunnelDeviceRow(int row, const QString& ip, const QString&
     });
     trackingOptions->addWidget(strategy, 1);
     actionColumn->addLayout(trackingOptions);
+    auto* controls = new QWidget(actions);
+    controls->setObjectName("imuControls");
+    auto* bar = new QHBoxLayout(controls);
+    bar->setContentsMargins(0,0,0,0);
+    auto* rate = new QComboBox(controls);
+    for (int hz : {10,20,50,100,200}) rate->addItem(tr("%1 Hz").arg(hz),hz);
+    rate->setCurrentIndex(rate->findData(robotImu_.value(key).selectedHz));
+    connect(rate,&QComboBox::currentIndexChanged,controls,[this,rate,key]{
+      robotImu_[key].selectedHz = rate->currentData().toInt();
+    });
+    rate->setAccessibleName(tr("IMU 上报频率"));
+    bar->addWidget(rate);
+    const auto apply = [this,ip,key,epoch=projectEpoch_](int hz) {
+      if (epoch != projectEpoch_ || !lastSensors_.contains(ip) || tunnelOnlineIps_.value(key) != ip ||
+          tunnelKeyForIp(ip) != key || !projectAllows(ip) || tunnelConflictingKeys_.contains(key) ||
+          tunnelOtaBusy(key) || tunnelUuidUpdates_.contains(ip)) return;
+      auto& state = robotImu_[key];
+      if (state.deadline) return;
+      state.pendingHz = hz;
+      state.deadline = QDateTime::currentMSecsSinceEpoch()+3000;
+      state.error.clear();
+      QByteArray cmd("IMUC");
+      cmd.append(char(hz)); // remaining seven little-endian bytes are zero-filled
+      sendTunnelExactAt(ip,cmd,"tunnel-imu-"+ip);
+      refreshRobotImu();
+    };
+    auto* start = new QPushButton(tr("上传/调频"),controls);
+    auto* stop = new QPushButton(tr("停止"),controls);
+    connect(start,&QPushButton::clicked,controls,[rate,apply]{ apply(rate->currentData().toInt()); });
+    connect(stop,&QPushButton::clicked,controls,[apply]{ apply(0); });
+    auto* navigation = new QPushButton(tr("IMU 标定"),controls);
+    connect(navigation,&QPushButton::clicked,this,[this,key]{openNavigation(key);});
+    bar->addWidget(navigation);
+    bar->addWidget(start);
+    bar->addWidget(stop);
+    actionColumn->addWidget(controls);
+    auto* sample = new QLabel(tr("IMU · 暂无数据"),actions);
+    sample->setObjectName("imuSample");
+    // ResizeToContents measures the cell before live samples arrive.
+    const auto metrics = sample->fontMetrics();
+    sample->setMinimumSize(metrics.horizontalAdvance(tr("加速度 XYZ (g)  -8.000 / -8.000 / -8.000")) + 16,
+                           4 * metrics.lineSpacing() + 12);
+    sample->setTextFormat(Qt::PlainText);
+    actionColumn->addWidget(sample);
   }
   tunnelDevicesTable_->setCellWidget(row, 5, actions);
 }
@@ -1150,8 +1204,81 @@ void AppWindow::confirmTunnelUuid(const QString& ip, const QString& uuid)
   QTimer::singleShot(0, this, &AppWindow::refreshTunnelDevices);
 }
 
+void AppWindow::refreshRobotImu()
+{
+  const auto now = QDateTime::currentMSecsSinceEpoch();
+  QStringList cards;
+  const bool live = sock_->state() == QAbstractSocket::ConnectedState;
+  if (!live) robotImu_.clear();
+  bool refreshMap=false;
+  for(auto it=navigation_.begin();it!=navigation_.end();++it) {
+    const auto ip=tunnelOnlineIps_.value(it.key());
+    if(!live || ip.isEmpty() || tunnelConflictingKeys_.contains(it.key()) || tunnelOtaBusy(it.key()) ||
+       !lastSensors_.contains(ip) || !projectAllows(ip)) it->interrupt(tr("设备不可用"));
+    it->tick(now);
+    refreshMap |= it->active();
+  }
+  if(refreshMap && !uwbView_->isHistoryDisplayed()) renderTunnelMap();
+  for (int row = 0; row < tunnelDeviceRows_.size(); ++row) {
+    auto* actions = tunnelDevicesTable_->cellWidget(row,5);
+    auto* label = actions ? actions->findChild<QLabel*>("imuSample") : nullptr;
+    if (!label) continue;
+    const auto ip = tunnelDeviceRows_.at(row);
+    const auto key = uuidForRow(tunnelDevicesTable_,row);
+    const bool online = live && lastSensors_.contains(ip) && tunnelOnlineIps_.value(key)==ip && tunnelKeyForIp(ip)==key;
+    const bool available = online && !tunnelConflictingKeys_.contains(key) && !tunnelOtaBusy(key) && !tunnelUuidUpdates_.contains(ip);
+    auto* controls = actions->findChild<QWidget*>("imuControls");
+    if (!online) {
+      controls->setEnabled(false);
+      label->setText(tr("IMU · 离线或身份冲突"));
+      continue;
+    }
+    auto& state = robotImu_[key];
+    if (state.deadline && now >= state.deadline) {
+      state.deadline = 0;
+      state.error = tr("应答超时");
+      state.hz = -1;
+    }
+    controls->setEnabled(available && !state.deadline);
+    QString status = state.hz > 0 ? tr("%1 Hz").arg(state.hz) : state.hz == 0 ? tr("已停止") : tr("频率未确认");
+    if (state.deadline) status = tr("等待应答");
+    if (!state.error.isEmpty()) status += " · " + state.error;
+    QString text = "IMU · " + status;
+    if (!state.received) text += tr("\n暂无数据");
+    else {
+      const auto& sample = state.sample;
+      const auto axes = [&](const char* x,const char* y,const char* z,double scale,int digits) {
+        return QStringLiteral("%1 / %2 / %3").arg(sample[x].toInt()/scale,0,'f',digits)
+            .arg(sample[y].toInt()/scale,0,'f',digits).arg(sample[z].toInt()/scale,0,'f',digits);
+      };
+      if (now-state.received > 1500) text += tr(" · 数据过期");
+      text += tr("\n加速度 XYZ (g)  %1\n角速度 XYZ (°/s)  %2\n%3 °C · %4")
+          .arg(axes("ax","ay","az",4096.,3),axes("gx","gy","gz",32.8,1))
+          .arg(sample["temp"].toInt()/100.,0,'f',2)
+          .arg(QDateTime::fromMSecsSinceEpoch(state.received).toString("HH:mm:ss.zzz"));
+    }
+    label->setText(text);
+    const auto fix = tunnelFixes_.value(key);
+    QString coords = fix.updatedMs ? tr("X %1  Y %2").arg(fix.position.x(),0,'f',2).arg(fix.position.y(),0,'f',2) : tr("X —  Y —（未定位）");
+    coords += tr("  Z %1 m").arg(tunnelDevices_.value(key).height,0,'f',2);
+    if (fix.updatedMs && now-fix.updatedMs > positionLifetimeMs) coords += tr(" · 位置过期");
+    auto nav=navigation_.constFind(key);
+    if(nav!=navigation_.cend() && nav->active()) {
+      coords=tr("X %1  Y %2 m").arg(nav->displayed().x(),0,'f',2).arg(nav->displayed().y(),0,'f',2);
+      if(nav->stage==RobotNavigation::Running && nav->fresh(now)) coords+=tr(" · 航向 %1°").arg(nav->heading(),0,'f',1);
+      coords+='\n'+nav->status(now);
+    }
+    if(imuDebug_ && (nav==navigation_.cend() || !nav->active())) coords=tr("DEBUG · 尚无 IMU 定位");
+    cards << key + '\n' + coords + '\n' + text;
+  }
+  const bool show = !cards.isEmpty() && !uwbView_->isHistoryDisplayed();
+  if (show) imuOverlay_->setText(cards.join("\n\n"));
+  imuOverlay_->setVisible(show);
+}
+
 void AppWindow::refreshTunnelDevices()
 {
+  const auto previousIps = tunnelOnlineIps_;
   tunnelOnlineIps_.clear();
   tunnelKeysByIp_.clear();
   tunnelDuplicateUuidKeys_.clear();
@@ -1196,6 +1323,9 @@ void AppWindow::refreshTunnelDevices()
         }
       }
     }
+  }
+  for (const auto& key : robotImu_.keys()) {
+    if (!tunnelOnlineIps_.contains(key) || previousIps.value(key) != tunnelOnlineIps_.value(key)) robotImu_.remove(key);
   }
   if (migratedSettings) saveTunnelDevices();
   auto visibleIps = tunnelKeysByIp_.keys();
@@ -1382,6 +1512,28 @@ void AppWindow::renderTunnelMap(bool fit)
   int points = 0;
   for (auto it = tunnelDevices_.cbegin(); it != tunnelDevices_.cend(); ++it) {
     const QString label = it.key();
+    if(it->role==TunnelRole::Robot) {
+      const auto nav=navigation_.constFind(label);
+      if(nav!=navigation_.cend() && nav->active() && !tunnelConflictingKeys_.contains(label)) {
+        const auto& samples=nav->debug?nav->comparison:nav->track;
+        const auto pos=nav->displayed();
+        const QColor color(nav->debug?"#d97706":"#138466");
+        auto* path=new QCPCurve(tunnelPlot_->xAxis,tunnelPlot_->yAxis);
+        path->removeFromLegend(); path->setPen(QPen(color,2));
+        int index=0;
+        for(const auto& point:samples) path->addData(index++,point.x(),point.y());
+        addPoint(nav->fresh(now)?robots:stale,pos,label);
+        if(nav->fresh(now) && nav->stage==RobotNavigation::Running) {
+          auto* arrow=new QCPItemLine(tunnelPlot_);
+          arrow->setHead(QCPLineEnding::esSpikeArrow); arrow->setPen(QPen(color,2));
+          const auto angle=qDegreesToRadians(nav->heading());
+          arrow->start->setCoords(pos);
+          arrow->end->setCoords(pos+QPointF(std::cos(angle),std::sin(angle))*(.045*tunnelPlot_->xAxis->range().size()));
+        }
+        ++points; continue;
+      }
+      if(imuDebug_) continue;
+    }
     if (it->confirmed) {
       addPoint(anchors, it->position, label);
       ++points;
@@ -1617,6 +1769,7 @@ void AppWindow::measureTunnelTarget(const QString& uuid, bool advancing, const Q
   QString summary;
   bool pairSucceeded = false;
   double worstResidual = 0;
+  const auto rangingStart=QDateTime::currentMSecsSinceEpoch();
   for (int round = 0; round < repetitions; ++round) {
     const QString roundText = realtime
         ? QStringLiteral("%1 · %2").arg(uuid, !allAnchors ? QStringLiteral("四站快速定位") : QStringLiteral("全站扫描"))
@@ -1724,6 +1877,10 @@ used << key;
       fix.references = references;
       fix.updatedMs = QDateTime::currentMSecsSinceEpoch();
       if (!advancing) {
+        // No shared ranging clock: use this round's midpoint and replay later IMU events.
+        auto nav=navigation_.find(uuid);
+        if(nav!=navigation_.end() && nav->active() && rangingStart>=nav->started)
+          nav->observe(mean,worstResidual,rangingStart+(fix.updatedMs-rangingStart)/2,fix.updatedMs);
         fix.history << mean;
         if (fix.history.size() > 120) fix.history.removeFirst();
       }

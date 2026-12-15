@@ -52,6 +52,8 @@ typedef struct TCP_packet TCP_packet;
 
 struct TCP_packet {
     bool upload_abort_alert;
+    bool session_bound;
+    uint32_t epoch;
     size_t offset;
     size_t length;
     int64_t enqueue_call_time_us;
@@ -81,6 +83,7 @@ void wifi_init_sta();
 //void send_out_data(int sock, TCP_data_queue *head);
 
 void net_event_handler(void* arg, esp_event_base_t event_base, int32_t event_id, void* event_data);
+bool tcp_queue_session_frame(const void *data, size_t length, uint32_t epoch);
 int add_to_tcp_queue(struct TCP_data_queue **head, const void *data, int size_of_data);
 void add_high_priority_to_tcp_queue(struct TCP_data_queue **head, const void *data, int size_of_data);
 

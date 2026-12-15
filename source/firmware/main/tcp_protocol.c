@@ -1,4 +1,5 @@
 #include "tcp_protocol.h"
+#include "imu.h"
 #include "sd_tx_diagnostics.h"
 #include "net_utils_ls.h"
 #include "control.h"
@@ -202,6 +203,12 @@ static bool dispatch_frame(const uint8_t *frame, size_t length)
 
     if (length == 19U && memcmp(frame, AT_header, 4) == 0) {
         if (memcmp(frame + 16, EAT_ender, 3) != 0) return true;
+        if (memcmp(frame + 4, "IMUC", 4) == 0) {
+            uint64_t hz = 0;
+            for (unsigned i = 0; i < 8; ++i) hz |= (uint64_t)frame[8 + i] << (8 * i);
+            imu_request(hz, tcp_protocol_connection_epoch());
+            return true;
+        }
         char command[20];
         memcpy(command, frame, 19);
         command[19] = '\0';
@@ -238,6 +245,7 @@ static bool dispatch_frame(const uint8_t *frame, size_t length)
 
     if (length == 39U && memcmp(frame, command_UUID, 4) == 0) {
         if (memcmp(frame + 36, EOU_ender, 3) == 0) {
+            if (memcmp(UUID, frame + 4, 32) != 0) imu_identity_changed();
             memcpy(UUID, frame + 4, 32);
             nvs_write_uuid();
         }

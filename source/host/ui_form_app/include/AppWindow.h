@@ -1,5 +1,6 @@
 #pragma once
 #include <QListWidget>
+#include "RobotNavigation.h"
 #include <QDialog>
 #include <QMainWindow>
 #include <QTcpSocket>
@@ -395,6 +396,19 @@ private:
   QLabel* tunnelOtaStatus_ = nullptr;
   QLabel* tunnelCommandStatus_ = nullptr;
   QLabel* tunnelMapRangeStatus_ = nullptr;
+  struct ImuState {
+    QJsonObject sample;
+    qint64 received = 0, deadline = 0;
+    int hz = -1, selectedHz = 10, pendingHz = -1;
+    QString error;
+  };
+  QHash<QString, ImuState> robotImu_;
+  bool imuDebug_ = false;
+  QHash<QString, RobotNavigation> navigation_;
+  void openNavigation(const QString& key);
+  void requestImu(const QString& key, int hz);
+  QLabel* imuOverlay_ = nullptr;
+  void refreshRobotImu();
   QLineEdit* tunnelCommand_ = nullptr;
   quint64 tunnelCommandBatch_ = 0;
   struct TunnelCommandTarget { int row; QString ip; QString label; };

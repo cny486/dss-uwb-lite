@@ -838,12 +838,14 @@ private:
     std::chrono::steady_clock::time_point lastDeviceRequestAt{};
     std::chrono::steady_clock::time_point lastSendAt{};
     std::string name;
+    std::string projectEpoch, targetIdentity;
   };
+  bool ota_target_locked(const std::string& ip, const OtaSession& session);
   std::mutex ota_mtx_;
   std::map<std::string, OtaSession> ota_sessions_; // key: ip
   bool ota_send_step1(const std::string& ip, const OtaSession& s);
   bool ota_send_packet(const std::string& ip, uint32_t pktIndex, const OtaSession& s);
-  bool ota_send_finish(const std::string& ip);
+  bool ota_send_finish(const std::string& ip, const OtaSession& s);
   bool ota_parse_device_request(const char* buf, int len, uint64_t& pktIndexOut);
   void ota_watchdog_tick();
 
