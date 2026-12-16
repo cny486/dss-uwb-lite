@@ -2,6 +2,10 @@
 
 状态以[台账](REQUIREMENTS.md)为准。分支 new，起点 950a0a5。IMU 源码已提交为 d3cf65a，记忆升级与 DOC-006 同批保存，未推送。[迭代前原文](history/pre-DOC-005.md)仅供追溯，不沿用其中的旧同步状态和授权。
 
+## WEB-001 · 本地进度看板
+
+从记忆目录双击 dashboard/Start.cmd，或执行 `node dashboard/build.cjs` 后打开 dashboard/progress.html。生成结果为本地快照，不入库；修改文档或提交后重新生成。历史事件来自台账提交，当前详情以工作区为准。换机需 Node.js 18+，缺少 Git 历史时仅按文档日期查看。未推送。
+
 ## IMU-002 · 停传解锁
 
 已更新 Qt 交付程序，[实板和回放](verification/IMU-002.md)通过，未推送。下一步同窗口标定、开始融合、停止上传，确认已停止后改频重标定；无成功应答时不判定解锁成功。

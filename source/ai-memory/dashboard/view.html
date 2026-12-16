@@ -1,0 +1,50 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>AI Work · 开发进度</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f3f6f8;color:#182b3c;font:14px/1.6 system-ui,'Microsoft Yahei',sans-serif}main,header>div{max-width:1160px;margin:auto;padding:24px}header{background:#10283b;color:white;border-bottom:4px solid #39d6b2}header>div,.line,nav,.filters{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}h1{font-size:26px;margin:6px 0}h2{font-size:18px}small,.muted,footer{color:#607488;font-size:12px}header small{color:#9fbaca}b,code{font-variant-numeric:tabular-nums}code{font-size:12px}strong{letter-spacing:2px;color:#63e2c9}button,input,select{font:inherit;color:inherit;border:1px solid #dbe3ea;background:white;border-radius:9px;padding:9px 13px;max-width:100%}button{cursor:pointer}button:hover{border-color:#169982;box-shadow:0 3px 12px #18385210}button:focus-visible{outline:3px solid #35c4ab}.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}.stats button{text-align:left;padding:15px 20px}.stats b{display:block;font-size:28px}.stats button:first-child{background:#123e47;color:white}.stats button:first-child small{color:#b9ded6}nav{margin:25px 0 12px}.tabs{display:flex;background:#e3eaf0;padding:4px;border-radius:11px}.tabs button{background:none;border:0}.tabs .on{background:white;box-shadow:0 1px 5px #15314918;font-weight:700}.filters{gap:6px}input{width:190px}.card{background:white;border:1px solid #dfe6ec;border-radius:14px;padding:18px;min-width:0}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(315px,100%),1fr));gap:14px;align-items:start}.row{display:flex;align-items:center;text-align:left;gap:12px;width:100%;margin:7px 0;padding:13px 15px;overflow-wrap:anywhere}.row span:nth-child(2){flex:1}.row code{min-width:60px;color:#62798b}.pill{display:inline-block;white-space:nowrap;padding:3px 9px;border-radius:7px;font-size:12px;font-weight:600;background:#edf1f5;color:#57677c}.good{background:#dcf6ec;color:#097658}.wait{background:#fff0d8;color:#975307}.work{background:#e4edff;color:#315eb1}.rail{border-left:2px solid #cbd8df;padding:0 0 13px 24px;margin-left:8px}.date{position:relative;font-weight:700;padding:9px 0}.date:before{content:'';position:absolute;left:-32px;top:14px;border-radius:100%;width:10px;height:10px;background:#0ba38b;border:2px solid white;box-shadow:0 0 0 2px #b8ded9}.date code{margin-left:10px;color:#61758a}progress{width:100%;height:8px;accent-color:#0c9981;margin:14px 0}.grid .row{padding:12px 0;border:0;border-top:1px solid #ebeff3;border-radius:0;flex-wrap:wrap}.grid .row code{width:100%}.grid .row:hover{color:#087663}dialog{width:min(710px,100%);max-width:100%;height:100%;max-height:100%;margin:0 0 0 auto;border:none;padding:0;color:inherit}dialog::backdrop{background:#081f32a3}dialog .line{position:sticky;top:0;background:#10283b;color:white;padding:14px 22px}dialog button{color:#10283b}article{padding:8px 24px 40px}pre{white-space:pre-wrap;overflow-wrap:anywhere;font:inherit;line-height:1.9}details{margin:10px 0;padding:12px;border-radius:9px;background:#f2f6f8}summary{cursor:pointer;font-weight:600}footer{padding:24px 0}#note{margin:15px 0}body:has(dialog[open]){overflow:hidden}@media(max-width:760px){.stats{grid-template-columns:1fr 1fr}main,header>div{padding:15px}.row{flex-wrap:wrap;gap:6px}.row code{width:100%}.filters input{width:100%}.stats button{padding:10px}.rail{padding-left:14px}.date:before{left:-22px}}
+</style>
+<header><div><div><strong>AI WORK　/　开发进度</strong><h1 id="project"></h1></div><div><div id="version"></div><small id="time"></small></div></div></header>
+<main><div class="stats" id="stats"></div><nav><div class="tabs"><button id="timeline">时间轴</button><button id="groups">功能分块</button></div><div class="filters"><input type="search" id="q" placeholder="搜索编号、需求、交接" aria-label="搜索"><select id="mod" aria-label="功能"><option value="">全部功能</option></select><select id="state" aria-label="当前状态"><option value="">全部状态</option></select><button id="clear">重置</button></div></nav><div class="muted" id="note" aria-live="polite"></div><section id="list"></section><footer>统计按当前需求条目计数，不按工时加权。已完成含已验收，已取消不计入完成率。时间来自台账提交，不代表实际开工时间。<br>本地快照 · 文档变化后重新运行 Start.cmd 生成新版。</footer></main>
+<dialog id="drawer"><div class="line"><b id="number"></b><button id="close">关闭 ×</button></div><article id="detail"></article></dialog>
+<script>
+const data=/*DATA*/;
+const $=id=>document.getElementById(id),tasks=data.tasks;
+const el=(tag,text,cls)=>{const x=document.createElement(tag);if(text!=null)x.textContent=text;if(cls)x.className=cls;return x};
+const done=s=>['已完成','已验收'].includes(s),valid=t=>t.status!=='已取消';
+const pill=s=>el('span',s,'pill '+(done(s)?'good':s==='待验证'?'wait':s==='已取消'?'':'work'));
+$('project').textContent=data.project;$('version').textContent=`${data.branch||'本地文档'}  /  ${data.head}`;$('time').textContent='生成于 '+data.generated;
+for(const [key,field] of [['mod','module'],['state','status']])for(const v of new Set(tasks.map(t=>t[field])))$(key).add(new Option(v,v));
+const clean=text=>text.replace(/\[([^\]]+)\]\([^)]+\)/g,'$1').replace(/^- \[x\]/gm,'☑').replace(/^- \[ \]/gm,'☐');
+function detail(t){
+ $('number').textContent=t.module+'  /  '+t.id;
+ const box=$('detail');box.replaceChildren(el('h2',t.title),pill(t.status),el('pre',clean(t.body)));
+ if(t.handoff)box.append(el('h2','开发交接'),el('pre',clean(t.handoff)));
+ box.append(el('h2','记录变化'));
+ for(const e of data.events.filter(e=>e.id===t.id))box.append(el('p',`${e.date} · ${e.hash} · ${e.action} → ${e.status}`,'muted'));
+ for(const f of t.links){const d=el('details');d.append(el('summary',f),el('pre',clean(data.docs[f])));box.append(d)}
+ $('drawer').showModal();$('drawer').scrollTop=0;
+}
+$('close').onclick=()=>$('drawer').close();
+function row(t,e){const r=el('button',null,'row'),desc=el('span',t.title);const checks=t.body.match(/^- \[[x ]\]/gm)||[];
+ const info=e?`${t.module} · ${e.action}`:checks.length?`勾选 ${checks.filter(c=>c.includes('x')).length}/${checks.length}`:'';
+ if(info)desc.append(el('br'),el('small',info));r.append(el('code',t.id),desc,pill(e?.status||t.status));r.onclick=()=>detail(t);return r}
+let grouped=false,bucket='';
+const buckets={'全部需求':()=>true,'已完成 / 验收':t=>done(t.status),'待验证':t=>t.status==='待验证','其余未完成':t=>valid(t)&&!done(t.status)&&t.status!=='待验证'};
+function render(){
+ const q=$('q').value.trim().toLowerCase();
+ const items=tasks.filter(t=>(!bucket||buckets[bucket](t))&&(!$('mod').value||t.module===$('mod').value)&&(!$('state').value||t.status===$('state').value)&&[t.id,t.title,t.body,t.handoff].join(' ').toLowerCase().includes(q));
+ $('timeline').className=grouped?'':'on';$('groups').className=grouped?'on':'';
+ $('note').textContent=`${bucket||'当前筛选'} · ${items.length} / ${tasks.length} 项　${grouped?'各模块按当前完成条目统计':'按当前状态筛选，时间轴标签为当时状态，点击查看最新详情'}　${data.warning}`;
+ const list=$('list');list.replaceChildren();list.className=grouped?'grid':'';
+ if(!items.length)list.append(el('div','没有匹配的需求，请调整筛选。','card'));
+ if(grouped){for(const name of new Set(items.map(t=>t.module))){
+ const a=items.filter(t=>t.module===name),n=a.filter(t=>done(t.status)).length,total=a.filter(valid).length;
+ const card=el('div',null,'card'),top=el('div',null,'line'),bar=el('progress');bar.max=total||1;bar.value=n;
+ top.append(el('b',name),el('small',`${n} / ${total} 已完成`));card.append(top,bar,...a.map(t=>row(t)));list.append(card)}
+ }else{let key,rail;const map=new Map(items.map(t=>[t.id,t]));for(const e of data.events){if(!map.has(e.id))continue;
+ if(key!==e.date+e.hash){key=e.date+e.hash;rail=el('div',null,'rail');const h=el('div',e.date,'date');h.append(el('code',e.hash));rail.append(h);list.append(rail)}rail.append(row(map.get(e.id),e))}}
+}
+function reset(){for(const k of ['mod','state','q'])$(k).value='';bucket='';render()}
+for(const [name,test] of Object.entries(buckets)){const b=el('button');b.append(el('small',name),el('b',tasks.filter(test).length));b.onclick=()=>{reset();bucket=name;render()};$('stats').append(b)}
+$('timeline').onclick=()=>{grouped=false;render()};$('groups').onclick=()=>{grouped=true;render()};$('clear').onclick=reset;
+for(const k of ['q','state','mod'])$(k).oninput=()=>{bucket='';render()};render();
+</script></html>
