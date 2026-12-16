@@ -1,4 +1,5 @@
 #include "AppWindow.h"
+#include "UwbView.h"
 
 #include <QtWidgets>
 #include <cmath>
@@ -20,6 +21,16 @@ void AppWindow::requestImu(const QString& key,int hz) {
     cmd.append(char(hz >> 8));
     sendTunnelExactAt(ip,cmd,"tunnel-imu-"+ip);
     refreshRobotImu();
+}
+
+void AppWindow::stopNavigation(const QString& key) {
+    auto nav=navigation_.find(key);
+    if(nav==navigation_.end()) return;
+    const bool owns=nav->ownsTracking;
+    navigation_.erase(nav);
+    if(owns) setTunnelRobotTracking(key,false);
+    refreshRobotImu();
+    if(!uwbView_->isHistoryDisplayed()) renderTunnelMap();
 }
 
 void AppWindow::openNavigation(const QString& key) {
@@ -100,9 +111,8 @@ void AppWindow::openNavigation(const QString& key) {
         tunnelTabs_->setCurrentWidget(tunnelMapPage_); renderTunnelMap(true); page.accept();
     });
     connect(stop,&QPushButton::clicked,&page,[&]{
-        const bool owns=navigation_.contains(key) && navigation_[key].ownsTracking;
-        navigation_.remove(key); if(owns) setTunnelRobotTracking(key,false);
-        confirm->setChecked(false); renderTunnelMap();
+        stopNavigation(key);
+        confirm->setChecked(false);
     });
     connect(close,&QPushButton::clicked,&page,&QDialog::accept);
     auto refresh=[&]{

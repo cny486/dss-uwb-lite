@@ -406,6 +406,7 @@ private:
   bool imuDebug_ = false;
   QHash<QString, RobotNavigation> navigation_;
   void openNavigation(const QString& key);
+  void stopNavigation(const QString& key);
   void requestImu(const QString& key, int hz);
   QLabel* imuOverlay_ = nullptr;
   void refreshRobotImu();

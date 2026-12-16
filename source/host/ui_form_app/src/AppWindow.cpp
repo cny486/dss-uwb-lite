@@ -14627,12 +14627,15 @@ void AppWindow::processPendingSocketMessages(){
             nav->sample(data, state.received);
           if (state.hz == 0) state.hz = -1;
         } else {
-          const int hz = data.value("hz").toInt();
-          if (state.deadline && data.value("status").toInt() == 0 && hz != state.pendingHz) continue;
+          const int hz = data.value("hz").toInt(-1);
+          const int status = data.value("status").toInt(-1);
+          if (state.deadline && status == 0 && hz != state.pendingHz) continue;
+          const bool stopped = state.deadline && state.pendingHz == 0 && status == 0 && hz == 0;
           state.deadline = 0;
           state.hz = hz;
           const QStringList errors{QString(),tr("参数错误"),tr("传感器故障"),tr("资源不足")};
-          state.error = errors.value(data.value("status").toInt(),tr("未知错误"));
+          state.error = errors.value(status,tr("未知错误"));
+          if (stopped) stopNavigation(key);
         }
         continue;
       }
