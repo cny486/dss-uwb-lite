@@ -33,7 +33,9 @@ public:
     qint64 calibrationStart = 0;
     int reference = 0;
     QPointF displayed() const { return debug ? inertial.position : reliable; }
-    bool fresh(qint64 now) const { return debug ? stage==Running && now-received<=500 : trusted(now); }
+    // Allow one slow sample period plus delivery jitter, even at 1 Hz.
+    bool sampleFresh(qint64 now) const { return received && now-received<=qMax(500,1500/rate); }
+    bool fresh(qint64 now) const { return debug ? stage==Running && sampleFresh(now) : trusted(now); }
     double heading() const { return (debug ? inertial : state).yaw(); }
     bool active() const { return stage == Running || stage == Interrupted; }
     void sample(const QJsonObject&, qint64 now);
@@ -44,6 +46,8 @@ public:
     bool trusted(qint64 now) const;
     void tick(qint64 now);
 private:
+    qint64 rateStartUs = 0;
+    int rateIntervals = 0;
     quint32 seq = 0;
     qint64 us = 0, lastObs = 0, lastTrack = 0;
     QVector3D meanA, meanW;

@@ -711,7 +711,8 @@ void AppWindow::createTunnelDeviceRow(int row, const QString& ip, const QString&
     connect(rate,&QSpinBox::valueChanged,controls,[this,key](int hz){
       robotImu_[key].selectedHz = hz;
     });
-    rate->setAccessibleName(tr("IMU 上报频率"));
+    rate->setAccessibleName(tr("IMU 标定、上传与融合频率"));
+    rate->setToolTip(tr("标定、上传与融合共用 1–2000 Hz；调频前请停止融合定位"));
     bar->addWidget(rate);
     const auto apply = [this,ip,key,epoch=projectEpoch_](int hz) {
       if (epoch != projectEpoch_ || !lastSensors_.contains(ip) || tunnelOnlineIps_.value(key) != ip ||
@@ -720,6 +721,7 @@ void AppWindow::createTunnelDeviceRow(int row, const QString& ip, const QString&
       requestImu(key,hz);
     };
     auto* start = new QPushButton(tr("上传/调频"),controls);
+    start->setObjectName("imuApply");
     auto* stop = new QPushButton(tr("停止"),controls);
     connect(start,&QPushButton::clicked,controls,[rate,apply]{ apply(rate->value()); });
     connect(stop,&QPushButton::clicked,controls,[apply]{ apply(0); });
@@ -1234,6 +1236,12 @@ void AppWindow::refreshRobotImu()
       state.hz = -1;
     }
     controls->setEnabled(available && !state.deadline);
+    const auto session=navigation_.constFind(key);
+    const bool locked=session!=navigation_.cend() && session->active();
+    auto* rate=controls->findChild<QSpinBox*>();
+    rate->setEnabled(!locked);
+    if(!rate->hasFocus() && rate->value()!=state.selectedHz) rate->setValue(state.selectedHz);
+    controls->findChild<QPushButton*>("imuApply")->setEnabled(!locked);
     QString status = state.hz > 0 ? tr("%1 Hz").arg(state.hz) : state.hz == 0 ? tr("已停止") : tr("频率未确认");
     if (state.deadline) status = tr("等待应答");
     if (!state.error.isEmpty()) status += " · " + state.error;

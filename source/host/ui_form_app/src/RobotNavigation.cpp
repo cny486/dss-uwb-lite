@@ -86,12 +86,22 @@ void RobotNavigation::sample(const QJsonObject& d, qint64 now) {
     if(stage==Idle || stage==Interrupted || stage==Failed) return;
     const auto t=d["time_us"].toString().toLongLong();
     const auto n=quint32(d["seq"].toInteger());
-    if(t<=0 || (us && (t<=us || n!=seq+1u || t-us>3500000/rate || now-received>500))) {
+    // Permit short missed slots at high rates, not a reset, replay or long outage.
+    // The five-second calibration still requires at least 80% sample coverage.
+    const quint32 advance=n-seq;
+    const int gapUs=qMax(10000,3500000/rate);
+    const quint32 maxAdvance=quint32(qMax(1,rate/100));
+    if(t<=0 || (us && (t<=us || !advance || advance>maxAdvance || t-us>gapUs || !sampleFresh(now)))) {
         interrupt("采样不连续"); return;
     }
     const double dt=us ? (t-us)*1e-6 : 0;
     us=t; seq=n; received=now;
-    if(dt>0) actualHz=actualHz ? .95*actualHz+.05/dt : 1/dt;
+    // Count intervals over device time: averaging 1/dt overstates jittery streams.
+    if(!dt) { rateStartUs=t; rateIntervals=0; actualHz=0; }
+    else if(++rateIntervals && t-rateStartUs>=500000) {
+        actualHz=rateIntervals*1e6/(t-rateStartUs);
+        rateStartUs=t; rateIntervals=0;
+    }
     const QVector3D rawA(d["ax"].toInt(),d["ay"].toInt(),d["az"].toInt());
     const QVector3D rawW(d["gx"].toInt(),d["gy"].toInt(),d["gz"].toInt());
     for(int i=0;i<3;++i) if(std::abs(rawA[i])>=32760 || std::abs(rawW[i])>=32760) {
@@ -140,11 +150,11 @@ void RobotNavigation::sample(const QJsonObject& d, qint64 now) {
     independent.stationary=independentQuiet>.6;
     predict(inertial,independent);
     history.push_back({input,state});
-    while(history.size()>1200 || history.front().input.ms<now-5000) history.pop_front();
+    while(history.size()>size_t(rate*5+1) || history.front().input.ms<now-5000) history.pop_front();
     if(!std::isfinite(state.sigma()) || !std::isfinite(state.position.x()+state.position.y())) interrupt("解算异常");
 }
 void RobotNavigation::start(QPointF origin, double yaw, qint64 now) {
-    if(stage!=Ready || now-received>300) return;
+    if(stage!=Ready || !sampleFresh(now)) return;
     state.frontAxis=reference;
     state.position=reliable=origin;
     state.bg=meanW;
@@ -186,13 +196,13 @@ void RobotNavigation::observe(QPointF xy, double residual, qint64 ms, qint64 now
 }
 bool RobotNavigation::trusted(qint64 now) const {
     if(stage==Interrupted) return corrected && lastGood==corrected && now-corrected<=3000;
-    return stage==Running && now-received<=500 && state.sigma()<3 && now-(corrected?corrected:started)<=10000;
+    return stage==Running && sampleFresh(now) && state.sigma()<3 && now-(corrected?corrected:started)<=10000;
 }
 void RobotNavigation::tick(qint64 now) {
     if(stage==Calibrating && calibrationStart && now-calibrationStart>=30000) {
         stage=Failed; reason="标定超时，请重试："+(reason.isEmpty()?QString("未取得连续静止数据"):reason); return;
     }
-    if(received && now-received>500) interrupt("IMU 中断");
+    if(received && !sampleFresh(now)) interrupt("IMU 中断");
     if(stage!=Running) return;
     if(trusted(now)) { reliable=state.position; lastGood=received; }
     if(now-lastTrack>=100) {

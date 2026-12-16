@@ -26,7 +26,9 @@ static uint32_t epoch, sequence;
 static uint16_t rate;
 static int64_t origin_us;
 static uint64_t slot;
-static uint8_t batch[8 * 33];
+enum { IMU_MAX_HZ = 2000, IMU_BATCH_HZ = 250, IMU_MAX_READ_ERRORS = 3 };
+static uint8_t batch[((IMU_MAX_HZ + IMU_BATCH_HZ - 1) / IMU_BATCH_HZ) * 33];
+static unsigned read_errors;
 static size_t used;
 
 static void flush_samples(void)
@@ -127,8 +129,10 @@ static void configure(imu_command_t cmd)
     if (!connected(cmd.epoch)) return;
     if (epoch != cmd.epoch) stop();
     epoch = cmd.epoch;
-    if (cmd.hz > 2000) { respond(IMU_INVALID, rate, epoch); return; }
+    if (cmd.hz > IMU_MAX_HZ) { respond(IMU_INVALID, rate, epoch); return; }
     if (rate) flush_samples();
+    // Repeated requests must not postpone the next sample (especially at 1 Hz).
+    if (rate && rate == cmd.hz) { respond(IMU_OK, rate, epoch); return; }
     if (!cmd.hz) { stop(); respond(IMU_OK, 0, epoch); return; }
     if (!timer) {
         const esp_timer_create_args_t args = {
@@ -153,10 +157,11 @@ static void configure(imu_command_t cmd)
             return;
         }
         sequence = 0;
+        read_errors = 0;
     }
     origin_us = esp_timer_get_time();
     slot = 1;
-    if (esp_timer_start_once(timer, (1000000U + cmd.hz - 1) / cmd.hz) != ESP_OK) {
+    if (esp_timer_start_periodic(timer, (1000000U + cmd.hz / 2) / cmd.hz) != ESP_OK) {
         stop();
         respond(IMU_RESOURCE, 0, epoch);
         return;
@@ -167,25 +172,25 @@ static void configure(imu_command_t cmd)
 
 static void sample(void)
 {
-    // Absolute deadlines avoid accumulated rounding errors at arbitrary rates.
+    // A delayed worker can coalesce ticks. Count skipped periods, never replay them.
     const int64_t now = esp_timer_get_time();
-    const uint64_t due = (uint64_t)(now - origin_us) * rate / 1000000ULL;
-    if (due < slot) return; // stale notification after a rate change
+    const uint32_t period = (1000000U + rate / 2) / rate;
+    const uint64_t due = (now - origin_us + period / 2) / period;
+    if (due < slot) return;
     sequence += (uint32_t)(due - slot);
     slot = due + 1;
-    const int64_t next = origin_us + (slot * 1000000ULL + rate - 1) / rate;
-    const int64_t delay = next - esp_timer_get_time();
-    if (esp_timer_start_once(timer, delay > 0 ? delay : 1) != ESP_OK) {
-        stop();
-        respond(IMU_RESOURCE, 0, epoch);
-        return;
-    }
     uint8_t data[14];
     if (read_regs(REG_ACCEL, data, sizeof(data)) != ESP_OK) {
-        stop();
-        respond(IMU_IO, 0, epoch);
+        // Skip a failed slot rather than reusing data or stopping on one NACK.
+        ++sequence;
+        flush_samples();
+        if (++read_errors >= IMU_MAX_READ_ERRORS) {
+            stop();
+            respond(IMU_IO, 0, epoch);
+        }
         return;
     }
+    read_errors = 0;
     uint64_t us = esp_timer_get_time();
     uint8_t frame[33] = {'I','M','U','D'};
     for (unsigned i = 0; i < 4; ++i) frame[7-i] = sequence >> (8*i);
@@ -203,7 +208,7 @@ static void sample(void)
     memcpy(batch + used, frame, sizeof(frame));
     used += sizeof(frame);
     // At most eight samples per queue entry; keep low rates immediate.
-    if (used >= sizeof(frame) * ((rate + 249U) / 250U)) flush_samples();
+    if (used >= sizeof(frame) * ((rate + IMU_BATCH_HZ - 1U) / IMU_BATCH_HZ)) flush_samples();
 }
 
 static void imu_task(void *arg)
@@ -216,7 +221,7 @@ static void imu_task(void *arg)
         if (events & 2) {
             while (xQueueReceive(commands, &cmd, 0) == pdTRUE) configure(cmd);
         }
-        if ((events & 1) && rate && !esp_timer_is_active(timer)) {
+        if ((events & 1) && rate) {
             sample();
         }
     }

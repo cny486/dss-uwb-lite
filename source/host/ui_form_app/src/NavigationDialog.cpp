@@ -9,7 +9,9 @@ void AppWindow::requestImu(const QString& key,int hz) {
        tunnelConflictingKeys_.contains(key) || tunnelOtaBusy(key) || tunnelUuidUpdates_.contains(ip) ||
        tunnelDevices_.value(key).role!=TunnelRole::Robot) return;
     auto& imu=robotImu_[key];
-    if(imu.deadline) return;
+    if(imu.deadline || hz<0 || hz>2000) return;
+    auto nav=navigation_.constFind(key);
+    if(nav!=navigation_.cend() && nav->active() && hz!=0) return;
     imu.pendingHz=hz;
     imu.deadline=QDateTime::currentMSecsSinceEpoch()+3000;
     imu.error.clear();
@@ -55,11 +57,12 @@ void AppWindow::openNavigation(const QString& key) {
     const int axisRow=form->rowCount()-2;
     form->setRowVisible(axisRow,false);
     connect(advanced,&QCheckBox::toggled,&page,[=](bool on){form->setRowVisible(axisRow,on);});
-    auto* rate=new QComboBox; for(int hz:{100,200}) rate->addItem(QString::number(hz)+" Hz",hz);
-    form->addRow(tr("采样率"),rate);
+    const int hz=robotImu_.value(key).selectedHz;
+    auto* rate=new QLabel(tr("%1 Hz（在设备页修改）").arg(hz));
+    form->addRow(tr("标定 / 上传 / 融合"),rate);
     auto* confirm=new QCheckBox(tr("已确认起点和参考轴的地图航向")); form->addRow(confirm);
     for(auto* spin:{x,y,yaw}) connect(spin,&QDoubleSpinBox::valueChanged,&page,[=]{confirm->setChecked(false);});
-    for(auto* box:{front,rate}) connect(box,&QComboBox::currentIndexChanged,&page,[=]{confirm->setChecked(false);});
+    connect(front,&QComboBox::currentIndexChanged,&page,[=]{confirm->setChecked(false);});
     auto* info=new QLabel; info->setWordWrap(true); info->setMinimumWidth(315); info->setTextFormat(Qt::PlainText);
     auto* progress=new QProgressBar; progress->setRange(0,5000);
     auto* calibrate=new QPushButton(tr("② 开始 / 重新静止标定（5 秒）"));
@@ -72,7 +75,6 @@ void AppWindow::openNavigation(const QString& key) {
     if(navigation_.contains(key)) {
         const auto& nav=navigation_[key];
         if(nav.active()) { x->setValue(nav.displayed().x()); y->setValue(nav.displayed().y()); yaw->setValue(nav.heading()); }
-        rate->setCurrentIndex(rate->findData(nav.rate));
     }
     auto valid=[&]{return tunnelOnlineIps_.value(key)==ip && tunnelKeyForIp(ip)==key && lastSensors_.contains(ip) &&
         !tunnelConflictingKeys_.contains(key) && !tunnelOtaBusy(key) && !tunnelUuidUpdates_.contains(ip) && projectAllows(ip) &&
@@ -82,7 +84,7 @@ void AppWindow::openNavigation(const QString& key) {
     connect(calibrate,&QPushButton::clicked,&page,[&]{
         if(!valid() || robotImu_.value(key).deadline) return;
         auto& n=navigation_[key]; if(n.active()) return;
-        n=RobotNavigation(); n.forward=front->currentData().toInt(); n.calibrationStart=QDateTime::currentMSecsSinceEpoch(); n.rate=rate->currentData().toInt();
+        n=RobotNavigation(); n.forward=front->currentData().toInt(); n.calibrationStart=QDateTime::currentMSecsSinceEpoch(); n.rate=hz;
         n.debug=imuDebug_;
         n.stage=RobotNavigation::Calibrating;
         requestImu(key,n.rate);
@@ -114,15 +116,15 @@ void AppWindow::openNavigation(const QString& key) {
             config->setProperty("axesSaved",true);
         } else if(!ready) config->setProperty("axesSaved",false);
         config->setEnabled(!n.active()); use->setEnabled(fresh());
-        for(auto* box:{front,rate}) box->setEnabled(n.stage==RobotNavigation::Idle || n.stage==RobotNavigation::Failed);
+        front->setEnabled(n.stage==RobotNavigation::Idle || n.stage==RobotNavigation::Failed);
         calibrate->setEnabled(valid() && !imu.deadline && !n.active());
         stop->setEnabled(n.stage!=RobotNavigation::Idle); stop->setText(n.active()?tr("停止融合定位（保留 IMU 上传）"):tr("取消标定 / 更改安装配置"));
-        start->setEnabled(valid() && ready && confirm->isChecked() && now-n.received<300);
+        start->setEnabled(valid() && ready && confirm->isChecked() && n.sampleFresh(now));
         progress->setValue(qBound(0,int(n.seconds*1000),5000));
         QString msg=!valid()?tr("设备不可用"):n.active()?n.status(now):
             imu.deadline?tr("正在设置采样率"):!imu.error.isEmpty()?imu.error:ready?tr("标定通过，请保持静止并确认起点"):
             !n.reason.isEmpty()?n.reason:tr("请保持站立静止 5 秒");
-        msg+=tr("\n%1 Hz · %2 g · %3 °/s").arg(n.actualHz,0,'f',1).arg(n.gNorm,0,'f',3).arg(n.gyroNorm,0,'f',2);
+        msg+=tr("\n实测 %1 Hz · %2 g · %3 °/s").arg(n.actualHz,0,'f',1).arg(n.gNorm,0,'f',3).arg(n.gyroNorm,0,'f',2);
         auto axisName=[](int i){return QString(i>0?"+":"-")+QString("XYZ")[std::abs(i)-1];};
         if(ready || n.active()) msg+=tr("\n最近朝上轴 %1 · 航向参考 %2（水平投影）").arg(axisName(n.up),axisName(n.reference));
         if(n.active()) msg+=tr("\nX %1  Y %2 m").arg(n.displayed().x(),0,'f',2).arg(n.displayed().y(),0,'f',2);
