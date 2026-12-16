@@ -133,6 +133,10 @@ add_executable(ui_form_app
   src/TunnelPages.cpp
   src/RobotNavigation.cpp
   src/NavigationDialog.cpp
+  src/TunnelNetwork.cpp
+  src/TunnelSurvey.cpp
+  src/TunnelRoute.cpp
+  src/TunnelRouteFit.cpp
   src/DeviceSettingsPanel.cpp
   src/UwbParallelScheduler.cpp
   src/UwbPageOps.cpp
@@ -168,6 +172,7 @@ add_executable(ui_form_app
 )
 
 target_include_directories(ui_form_app PRIVATE
+  ${UWB_VIEW_DELIVERY_DIR}/source/core/third_party/eigen-3.4.0
   recovery/client recovery/shared
   ${CMAKE_CURRENT_SOURCE_DIR}/../board_build_package/include
   ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -230,3 +235,35 @@ set(UI_OUTPUT_BIN_DIR "${UI_OUTPUT_BIN_ROOT}/ui")
 file(MAKE_DIRECTORY "${UI_OUTPUT_BIN_ROOT}" "${UI_OUTPUT_BIN_DIR}")
 set_target_properties(ui_form_app PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${UI_OUTPUT_BIN_DIR}")
 
+if(BUILD_TESTING)
+  add_executable(tunnel_planar_test test/tunnel_planar_test.cpp)
+  add_executable(tunnel_selection_test test/tunnel_selection_test.cpp)
+  add_executable(tunnel_route_test test/tunnel_route_test.cpp src/TunnelRoute.cpp)
+  add_executable(tunnel_link_test test/tunnel_link_test.cpp)
+  add_executable(tunnel_transition_test test/tunnel_transition_test.cpp)
+  target_link_libraries(tunnel_transition_test PRIVATE Qt${QT_MAJOR}::Widgets)
+  add_executable(tunnel_route_settings_test test/tunnel_route_settings_test.cpp)
+  target_link_libraries(tunnel_route_settings_test PRIVATE Qt${QT_MAJOR}::Widgets)
+  add_library(tunnel_test_solver STATIC src/TunnelNetwork.cpp src/TunnelSurvey.cpp
+    src/TunnelRoute.cpp src/TunnelRouteFit.cpp)
+  target_link_libraries(tunnel_test_solver PUBLIC Qt${QT_MAJOR}::Core)
+  target_include_directories(tunnel_test_solver PUBLIC src PRIVATE
+    ${UWB_VIEW_DELIVERY_DIR}/source/core/third_party/eigen-3.4.0)
+  add_executable(tunnel_network_test test/tunnel_network_test.cpp)
+  target_link_libraries(tunnel_network_test PRIVATE tunnel_test_solver)
+  add_executable(tunnel_collection_test test/tunnel_collection_test.cpp)
+  target_link_libraries(tunnel_collection_test PRIVATE tunnel_test_solver Qt${QT_MAJOR}::Widgets Qt${QT_MAJOR}::Network)
+  foreach(t IN ITEMS tunnel_planar_test tunnel_selection_test tunnel_network_test
+                     tunnel_route_test tunnel_route_settings_test tunnel_transition_test tunnel_link_test tunnel_collection_test)
+    target_link_libraries(${t} PRIVATE Qt${QT_MAJOR}::Core)
+    add_test(NAME ${t} COMMAND ${t} WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/test")
+  endforeach()
+  set_tests_properties(tunnel_route_settings_test tunnel_transition_test tunnel_collection_test PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+endif()
+
+if(BUILD_TESTING)
+  add_executable(robot_navigation_test test/robot_navigation_test.cpp src/RobotNavigation.cpp)
+  target_include_directories(robot_navigation_test PRIVATE include)
+  target_link_libraries(robot_navigation_test PRIVATE Qt${QT_MAJOR}::Core Qt${QT_MAJOR}::Gui)
+  add_test(NAME robot_navigation_test COMMAND robot_navigation_test)
+endif()

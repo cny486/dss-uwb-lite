@@ -28,7 +28,7 @@ void AppWindow::installFusionOperations() {
   auto* grid=new QGridLayout(local);grid->setContentsMargins(0,0,0,0);
   grid->addWidget(tunnelPlot_,0,0);
   // renderTunnelMap creates one text item per device. Preserve the key across zoom/pan replots.
-  connect(tunnelPlot_, &QCustomPlot::beforeReplot, this, [this] {
+  connect(tunnelPlot_, &QCustomPlot::afterLayout, this, [this] {
     const auto bounds = tunnelPlot_->axisRect()->rect();
     for (int i = 0; i < tunnelPlot_->itemCount(); ++i) {
       auto* label = qobject_cast<QCPItemText*>(tunnelPlot_->item(i));
@@ -43,11 +43,12 @@ void AppWindow::installFusionOperations() {
       label->setText(key + '\n' + detail);
       const QFontMetrics metrics(label->font());
       const auto pixel = label->position->pixelPosition();
-      const bool left = pixel.x() + std::max(metrics.horizontalAdvance(key), metrics.horizontalAdvance(detail)) + 10 > bounds.right();
+      const int margin = tunnelMapLayers_==CurrentMap ? 8 : 14;
+      const bool left = pixel.x() + std::max(metrics.horizontalAdvance(key), metrics.horizontalAdvance(detail)) + margin > bounds.right();
       const bool below = pixel.y() - 2 * metrics.lineSpacing() - 6 < bounds.top();
       label->setTextAlignment(Qt::AlignLeft | Qt::AlignVCenter);
       label->setPositionAlignment((left ? Qt::AlignRight : Qt::AlignLeft) | (below ? Qt::AlignTop : Qt::AlignBottom));
-      label->setPadding(QMargins(left ? 0 : 8, below ? 4 : 0, left ? 8 : 0, below ? 0 : 4));
+      label->setPadding(QMargins(left ? 0 : margin, below ? 4 : 0, left ? margin : 0, below ? 0 : 4));
     }
   });
   // The live planar page uses QCustomPlot, while the other views emit devicePointClicked.
@@ -86,13 +87,16 @@ void AppWindow::installFusionOperations() {
     const auto device=tunnelDevices_.constFind(key);
     const auto fix=tunnelFixes_.constFind(key);
     const auto navigation=navigation_.constFind(key);
+    const bool batchPoint=!history && remeasureMap_.has_value();
+    if (batchPoint && (device==tunnelDevices_.cend() || !remeasureMap_->positions.contains(key))) return;
     const bool liveNav=!history && navigation!=navigation_.cend() && navigation->active() && device!=tunnelDevices_.cend() && device->role==TunnelRole::Robot;
-    if (localPoint && (history || device==tunnelDevices_.cend() || (!liveNav && !device->confirmed && fix==tunnelFixes_.cend()))) return;
+    if (localPoint && (history || device==tunnelDevices_.cend() || (!batchPoint && !liveNav && !device->confirmed && fix==tunnelFixes_.cend()))) return;
     if (!history && device!=tunnelDevices_.cend()) {
       const bool initial=device->role==TunnelRole::InitialAnchor;
       const bool robot=device->role==TunnelRole::Robot;
-      if (localPoint) {
-        const auto pos=liveNav?navigation->displayed():device->confirmed?device->position:fix->position;
+      if (batchPoint || localPoint) {
+        const auto pos=batchPoint?remeasureMap_->positions.value(key):
+            liveNav?navigation->displayed():device->confirmed?device->position:fix->position;
         point["x"]=pos.x(); point["y"]=pos.y(); point["z"]=device->height;
       }
       point["initial"]=initial;
@@ -101,8 +105,8 @@ void AppWindow::installFusionOperations() {
       else if (fix!=tunnelFixes_.cend()) point["updatedMs"]=fix->updatedMs;
       if (robot) {
         point["role"]="robot";
-        if(liveNav) point["updatedMs"]=(navigation->debug?navigation->received:navigation->lastGood);
-        point["stale"]=liveNav?!navigation->fresh(QDateTime::currentMSecsSinceEpoch()):QDateTime::currentMSecsSinceEpoch()-point["updatedMs"].toInteger()>15000;
+        if(liveNav) point["updatedMs"]=navigationWallTime(navigation->debug?navigation->received:navigation->lastGood);
+        point["stale"]=liveNav?!navigation->fresh(navigationNow()):QDateTime::currentMSecsSinceEpoch()-point["updatedMs"].toInteger()>15000;
       } else if (device->role==TunnelRole::AdvancingAnchor) {
         point["role"]=device->confirmed?"station":"candidate";
         point["coordinateSource"]="advancing";
@@ -110,7 +114,7 @@ void AppWindow::installFusionOperations() {
     }
     const auto role=point["role"].toString();
     const bool initial=point["initial"].toBool();
-    const auto type=initial?tr("初始基站"):role=="candidate"?tr("推进基站（待确认）"):
+    const auto type=initial?tr("初始基站"):batchPoint || role=="candidate"?tr("推进基站（待确认）"):
         role=="robot"?(point["stale"].toBool()?tr("机器狗（位置过期）"):tr("机器狗")):
         role=="station"?(point["coordinateSource"]=="advancing"?tr("推进基站（已确认）"):tr("基站")):tr("从机");
     const auto ms=point["updatedMs"].toInteger();
@@ -118,9 +122,37 @@ void AppWindow::installFusionOperations() {
     const auto identity=point["uuidDisplay"].toString(key);
     QStringList lines{tr("设备 UUID：%1").arg(identity.isEmpty()?uuid:identity)};
     if (identity.size()>6) lines<<tr("短 UUID：%1").arg(uuid);
-    lines<<tr("类型：%1").arg(type)<<tr("X：%1 m     Y：%2 m     Z：%3 m")
-        .arg(point["x"].toDouble(),0,'f',3).arg(point["y"].toDouble(),0,'f',3).arg(point["z"].toDouble(),0,'f',3)
-        <<(history?tr("本轮出图时间：%1"):initial?tr("坐标录入时间：%1"):tr("上次定位时间：%1")).arg(time);
+    if (!history && !batchPoint && device!=tunnelDevices_.cend() && !device->optimizationBatch.isEmpty() && device->confirmed) {
+      const auto origin=device->firstPosition();
+      const auto label=device->hasManualPosition() ? tr("首次人工定位") : tr("首次自动初算");
+      lines<<tr("%1 (%2, %3) m").arg(label).arg(origin.x(),0,'f',3).arg(origin.y(),0,'f',3);
+      const auto describe = [&](const QString& name, const NetworkSolution& solution) {
+        if (solution.batch.isEmpty()) return;
+        lines<<tr("%1 (%2, %3) m · 相对%4移动 %5 m%6").arg(name)
+            .arg(solution.position.x(),0,'f',3).arg(solution.position.y(),0,'f',3)
+            .arg(label).arg(QLineF(origin,solution.position).length(),0,'f',3)
+            .arg(solution.batch==device->optimizationBatch ? tr("（当前）") : QString());
+      };
+      describe(tr("一键重新推进"),device->history);
+      describe(tr("全部重新推进"),device->remeasured);
+      if (!device->history.batch.isEmpty() && !device->remeasured.batch.isEmpty())
+        lines<<tr("两次优化相距 %1 m").arg(QLineF(device->history.position,device->remeasured.position).length(),0,'f',3);
+    }
+    lines<<tr("类型：%1").arg(type);
+    if (!batchPoint && localPoint && tunnelMapLayers_!=CurrentMap && device->confirmed) lines<<tr("工程当前坐标");
+    lines<<tr("X：%1 m     Y：%2 m     Z：%3 m")
+        .arg(point["x"].toDouble(),0,'f',3).arg(point["y"].toDouble(),0,'f',3).arg(point["z"].toDouble(),0,'f',3);
+    if (!batchPoint || initial)
+      lines<<(history?tr("本轮出图时间：%1"):initial?tr("坐标录入时间：%1"):(liveNav ? tr("显示位置时间 %1") : tr("上次定位时间：%1"))).arg(time);
+    if (liveNav) {
+      const auto formatTime = [](qint64 ms) {
+        return ms ? QDateTime::fromMSecsSinceEpoch(navigationWallTime(ms)).toString("HH:mm:ss.zzz") : tr("暂无");
+      };
+      lines << navigation->status(navigationNow())
+            << tr("最近 UWB 实测 %1 · 上次融合校正 %2").arg(formatTime(navigation->measuredMs), formatTime(navigation->corrected));
+      if (!navigation->firstFault.isEmpty()) lines << navigation->firstFault;
+      if (!navigation->recoveryLog.isEmpty()) lines << navigation->recoveryLog;
+    }
     auto* info=new QMessageBox(QMessageBox::Information,history?tr("历史定位点详情"):tr("定位点详情"),QString(),QMessageBox::Close,this);
     info->setObjectName("fusionPointDetails");
     info->setTextFormat(Qt::PlainText);
@@ -130,6 +162,8 @@ void AppWindow::installFusionOperations() {
     if (!history) {
       const auto ip=tunnelOnlineIps_.value(key);
       lines<<tr("在线状态：%1").arg(fusionDeviceState(tunnelConflictingKeys_.contains(key),!ip.isEmpty()));
+      if (device!=tunnelDevices_.cend() && device->positionExpired)
+        lines<<tr("位置过期 · 显示最后记录的坐标");
       const auto canFlash=[this,key,ip,epoch=projectEpoch_] {
         return !ip.isEmpty() && projectEpoch_==epoch && !uwbView_->isHistoryDisplayed() &&
             tunnelOnlineIps_.value(key)==ip && lastSensors_.contains(ip) && ip_uuid_display_.value(ip)==key &&
@@ -178,7 +212,12 @@ void AppWindow::installFusionOperations() {
       auto* text=qobject_cast<QCPItemText*>(tunnelPlot_->item(i));
       if (text && QLineF(text->position->pixelPosition(),e->position()).length()<=10)
         hits<<text->text().section('\n',0,0);
+      auto* link=qobject_cast<QCPItemLine*>(tunnelPlot_->item(i));
+      if (link && link->property("comparisonStation").isValid() &&
+          QLineF(link->start->pixelPosition(),e->position()).length()<=10)
+        hits<<link->property("comparisonStation").toString();
     }
+    hits.removeDuplicates();
     if (hits.isEmpty()) return;
     click->setProperty("key",hits.size()==1?hits.first():QString());
     click->start(QApplication::doubleClickInterval());
@@ -193,7 +232,27 @@ void AppWindow::installFusionOperations() {
   connect(view,&UwbView::historyDisplayChanged,view,switchMap);
   switchMap();
   connect(tunnelTabs_,&QTabWidget::currentChanged,view,[this](int){if(tunnelTabs_->currentWidget()!=tunnelMapPage_)uwbView_->hidePositioningControls();});
-  connect(view,&UwbView::debugModeChanged,this,[this](bool enabled){uwbViewDebugEnabled_=enabled;appendUwbLog(enabled?tr("定位调试已启用"):tr("定位调试已关闭"),true);});
+  projectDebugLog_ = new ProjectDebugLog(this, [this](const QString& message) {
+    appendUwbLog(message, true);
+    statusBar()->showMessage(message, 12000);
+  });
+  auto* debugAction = view->findChild<QAction*>("positionDebug");
+  const auto resetDebugWorkspace = [this, debugAction] {
+    projectDebugLog_->enterWorkspace(workRoot(), projectId_);
+    if (debugAction->isChecked() && !projectDebugLog_->start()) debugAction->setChecked(false);
+  };
+  resetDebugWorkspace();
+  connect(this, &AppWindow::workspaceChanged, view, resetDebugWorkspace);
+  connect(view, &UwbView::debugModeChanged, this, [this, debugAction](bool enabled) {
+    if (enabled && !projectDebugLog_->start()) {
+      debugAction->setChecked(false);
+      return;
+    }
+    if (!enabled) projectDebugLog_->stop();
+    uwbViewDebugEnabled_ = enabled;
+  });
+  debugAction->setChecked(true);
+  connect(qApp, &QCoreApplication::aboutToQuit, projectDebugLog_, [this] { projectDebugLog_->stop(); });
   auto* ops=view->findChild<QVBoxLayout*>("advancingStationControls");
   auto* apply=view->findChild<QPushButton*>("applyConstraint");
   auto* row=qobject_cast<QHBoxLayout*>(apply->parentWidget()->layout()->itemAt(1)->layout());
@@ -203,6 +262,22 @@ void AppWindow::installFusionOperations() {
   connect(apply,&QPushButton::clicked,this,[this,width]{
     QSettings(workSettings(),QSettings::IniFormat).setValue("Fusion/width",width->value());
     if(auto* box=findChild<QDoubleSpinBox*>("fusionSettingsWidth"))box->setValue(width->value());
+  });
+  width->setFixedWidth(std::max(width->sizeHint().width(), view->findChild<QDoubleSpinBox*>("constraintSigma")->width()));
+  auto* project=new QPushButton(tr("自由模式"));project->setObjectName("projectShortcut");row->addWidget(project);
+  connect(project,&QPushButton::clicked,this,[this]{if(auto* page=tunnelTabs_->findChild<QWidget*>("fusionScanPage"))tunnelTabs_->setCurrentWidget(page);});
+  project->hide();
+  row->addStretch(1);
+  view->beginNewMeasurementSession(workRoot().toStdString());
+  auto* more=view->findChild<QPushButton*>("fusionMore");
+  auto* menu=more->menu();
+  menu->addAction(tr("机器狗 · IMU 标定与融合定位"),this,[this]{
+    QStringList keys;
+    for(const auto& key:tunnelOnlineIps_.keys()) if(tunnelDevices_.value(key).role==TunnelRole::Robot && !tunnelConflictingKeys_.contains(key)) keys<<key;
+    keys.sort();
+    if(keys.isEmpty()){QMessageBox::information(this,tr("IMU 标定"),tr("请先连接机器狗并设置设备角色。"));return;}
+    const auto selected=keys.size()==1?keys.first():QInputDialog::getItem(this,tr("IMU 标定"),tr("选择机器狗"),keys,0,false);
+    if(!selected.isEmpty()) openNavigation(selected);
   });
   auto* imuOnly=new QPushButton(tr("不可信定位 DEBUG · 仅 IMU"));
   imuOnly->setCheckable(true);
@@ -215,20 +290,134 @@ void AppWindow::installFusionOperations() {
     showFusionLocalMap(); renderTunnelMap(true);
   });
   connect(this,&AppWindow::workspaceChanged,imuOnly,[imuOnly]{imuOnly->setChecked(false);});
-  auto* project=new QPushButton(tr("自由模式"));project->setObjectName("projectShortcut");row->addWidget(project);
-  connect(project,&QPushButton::clicked,this,[this]{if(auto* page=tunnelTabs_->findChild<QWidget*>("fusionScanPage"))tunnelTabs_->setCurrentWidget(page);});
-  view->beginNewMeasurementSession(workRoot().toStdString());
-  auto* menu=view->findChild<QPushButton*>("fusionMore")->menu();
-  menu->addAction(tr("机器狗 · IMU 标定与融合定位"),this,[this]{
-    QStringList keys;
-    for(const auto& key:tunnelOnlineIps_.keys()) if(tunnelDevices_.value(key).role==TunnelRole::Robot && !tunnelConflictingKeys_.contains(key)) keys<<key;
-    keys.sort();
-    if(keys.isEmpty()){QMessageBox::information(this,tr("IMU 标定"),tr("请先连接机器狗并设置设备角色。"));return;}
-    const auto selected=keys.size()==1?keys.first():QInputDialog::getItem(this,tr("IMU 标定"),tr("选择机器狗"),keys,0,false);
-    if(!selected.isEmpty()) openNavigation(selected);
+  menu->addAction(tr("选择基站定义直线…"), this, &AppWindow::configureTunnelSection);
+  menu->addAction(tr("进入弯段（暂停直线约束）"), this, [this] {
+    if (tunnelMeasuring_) { QMessageBox::information(this,tr("路段"),tr("请等待当前测距完成。")); return; }
+    setTunnelSection("bend", tunnelRouteState().current.heading, {}, {});
   });
+  auto* sectionLabel = new QLabel;
+  sectionLabel->setObjectName("routeSummary");
+  sectionLabel->setTextFormat(Qt::PlainText);
+  sectionLabel->setWordWrap(true);
+  auto* sectionRow = new QHBoxLayout;
+  sectionRow->addWidget(sectionLabel,1);
+  auto* manageTurns = new QPushButton;
+  manageTurns->setObjectName("manageTunnelTurns");
+  manageTurns->setAutoDefault(false);
+  manageTurns->setStyleSheet(more->styleSheet());
+  manageTurns->setFixedHeight(more->height());
+  manageTurns->setSizePolicy(QSizePolicy::Fixed,QSizePolicy::Fixed);
+  sectionRow->addWidget(manageTurns);
+  ops->addLayout(sectionRow);
+  connect(manageTurns,&QPushButton::clicked,this,[this,manageTurns] {
+    auto* owner=manageTurns->window();
+    const auto busy=[this,owner] {
+      if (!projectBusy() && !uwbWaitLoop_) return false;
+      QMessageBox::information(owner,tr("拐点管理"),tr("请先停止跟踪，并等待测距、标定、控制或升级完成。"));
+      return true;
+    };
+    if (busy()) return;
+    const auto file=workSettings(),projectId=projectId_,epoch=projectEpoch_;
+    // Include registered stations even before their first connection.
+    QStringList stations;
+    for (auto it=tunnelDevices_.cbegin();it!=tunnelDevices_.cend();++it) {
+      if (!projectRoot_.isEmpty() && !projectMembers_.contains(it.key())) continue;
+      if (it->role==TunnelRole::AdvancingAnchor) stations.append(it.key());
+    }
+    for (const auto& id:std::as_const(projectMembers_))
+      if (!tunnelDevices_.contains(id) && tunnelRoleFromUuid(id)==TunnelRole::AdvancingAnchor)
+        stations.append(id);
+    auto staged=tunnel_route::loadConfig(file);
+    if (!tunnel_route::editConfig(owner,stations,staged)) return;
+    if (projectId_!=projectId || workSettings()!=file || projectEpoch_!=epoch) {
+      QMessageBox::warning(owner,tr("拐点管理"),tr("工程或设备范围已变化，未保存。请重新打开拐点管理。"));
+      return;
+    }
+    if (busy()) return;
+    if (!tunnel_route::saveConfig(file,staged)) {
+      QMessageBox::warning(owner,tr("拐点管理"),tr("无法保存拐点设置，请检查工程目录是否可写。"));
+      return;
+    }
+    invalidateTunnelRouteCandidates();
+    projectLog(tr("保存拐点设置，共 %1 个拐点").arg(staged.turns.size()));
+    emit tunnelSectionChanged();
+    refreshTunnelDevices();
+    renderTunnelMap();
+  });
+  auto* compare = new QComboBox;
+  compare->setObjectName("compareTunnelSurvey");
+  compare->addItem(tr("当前工程"),int(CurrentMap));
+  compare->addItem(tr("首次人工定位"),int(ManualMap));
+  compare->addItem(tr("一键重新推进"),int(HistoryMap));
+  compare->addItem(tr("全部重新推进"),int(RemeasuredMap));
+  compare->addItem(tr("首次人工 + 一键"),ManualMap|HistoryMap);
+  compare->addItem(tr("首次人工 + 全部"),ManualMap|RemeasuredMap);
+  compare->addItem(tr("一键 + 全部"),HistoryMap|RemeasuredMap);
+  compare->addItem(tr("三组叠加"),ManualMap|HistoryMap|RemeasuredMap);
+  compare->setToolTip(tr("仅切换平面图的显示。对比使用每站最近应用的结果，包含离线站。"));
+  auto* compareRow = new QHBoxLayout;
+  compareRow->addWidget(new QLabel(tr("对比")));
+  compareRow->addWidget(compare);
+  compareRow->addStretch();
+  auto* clearMap = new QPushButton(tr("清空定位图"));
+  clearMap->setObjectName("clearTunnelMap");
+  clearMap->setToolTip(tr("清空当前图上的点和轨迹，保留工程坐标。可在「更多」中恢复定位点。"));
+  compareRow->addWidget(clearMap);
+  ops->addLayout(compareRow);
+  connect(compare,&QComboBox::currentIndexChanged,this,[this,compare,closeDetails]{
+    closeDetails();
+    tunnelMapLayers_=compare->currentData().toInt();
+    showFusionLocalMap();
+    renderTunnelMap(true);
+  });
+  connect(this,&AppWindow::workspaceChanged,compare,[compare]{compare->setCurrentIndex(0);});
+  const auto setMapCleared = [this, compare, closeDetails](bool clear) {
+    closeDetails();
+    if (auto* pulse = tunnelMapPage_->findChild<QTimer*>("fusionMapPulse")) pulse->stop();
+    tunnelMapPage_->setProperty("flashTicks", 0);
+    tunnelMapPage_->setProperty("fusionFlashUuid", QVariant());
+    for (auto it = tunnelDevices_.begin(); it != tunnelDevices_.end(); ++it) {
+      it->hiddenOnMap = clear && (it->confirmed || tunnelFixes_.contains(it.key()));
+      if (!clear) it->skippedInLastBatch = false;
+    }
+    if (clear) {
+      for (auto& fix : tunnelFixes_) fix.history.clear();
+    }
+    tunnelMapFitted_ = false;
+    if (compare->currentIndex() != 0) {
+      compare->setCurrentIndex(0);
+    } else {
+      showFusionLocalMap();
+      renderTunnelMap(true);
+    }
+    projectLog(clear ? tr("清空定位图") : tr("显示全部定位点"));
+  };
+  connect(clearMap, &QPushButton::clicked, this, [setMapCleared] { setMapCleared(true); });
+  auto* restoreMap = menu->addAction(tr("显示全部定位点"), this, [setMapCleared] { setMapCleared(false); });
+  auto refreshSection = [this,sectionLabel,manageTurns,width] {
+    QSettings cfg(workSettings(),QSettings::IniFormat);
+    sectionLabel->setText(tunnelRouteSummary());
+    const auto config=tunnel_route::loadConfig(workSettings());
+    const auto enabled=std::count_if(config.turns.cbegin(),config.turns.cend(),
+                                    [](const auto& turn){return turn.enabled;});
+    manageTurns->setText(tr("拐点管理（%1）").arg(enabled));
+    manageTurns->setToolTip(tr("共 %1 个拐点，已启用 %2 个。可设置转向、出弯站和偏差阈值。")
+                            .arg(config.turns.size()).arg(enabled));
+    width->setValue(cfg.value("Fusion/width",0).toDouble());
+  };
+  connect(this,&AppWindow::workspaceChanged,sectionLabel,refreshSection);
+  connect(this,&AppWindow::tunnelSectionChanged,sectionLabel,refreshSection);
+  refreshSection();
   menu->addAction(tr("返回实时平面图"),this,&AppWindow::showFusionLocalMap);
-  menu->addAction(tr("保存当前定位快照"),view,[view]{view->archiveFusionMap();});
+  auto* snapshot=menu->addAction(tr("保存当前定位快照"),view,[view]{view->archiveFusionMap();});
+  connect(this,&AppWindow::remeasureMapActiveChanged,view,[=](bool active) {
+    closeDetails();
+    if (active) compare->setCurrentIndex(0);
+    compare->setDisabled(active);
+    clearMap->setDisabled(active);
+    restoreMap->setDisabled(active);
+    snapshot->setDisabled(active);
+  });
   installFusionStations(ops);
 }
 
@@ -241,36 +430,59 @@ void AppWindow::showFusionLocalMap(){
 
 void AppWindow::syncFusionMap(){
   if(!uwbView_)return;
+  if (remeasureMap_) {
+    // Preview points belong only to the display. setStations would reset
+    // the solver and replace the project's confirmed reference coordinates.
+    QJsonArray points;
+    QVariantMap states;
+    const auto& positions=remeasureMap_->positions;
+    for (auto it=positions.cbegin();it!=positions.cend();++it) {
+      const auto device=tunnelDevices_.constFind(it.key());
+      if (device==tunnelDevices_.cend()) continue;
+      const auto uuid=it.key().right(6).toUpper();
+      states.insert(uuid,fusionDeviceState(tunnelConflictingKeys_.contains(it.key()),tunnelOnlineIps_.contains(it.key())));
+      points.append(QJsonObject{{"uuid",uuid},{"uuidDisplay",it.key()},{"x",it->x()},{"y",it->y()},
+          {"z",device->height},{"initial",device->role==TunnelRole::InitialAnchor}});
+    }
+    uwbView_->setProperty("fusionDeviceStates",states);
+    uwbView_->setRemeasurePreview(points,true);
+    return;
+  }
   QJsonArray points,anchors;
   std::vector<uwb::Vec3> xyz;std::vector<uint32_t> addresses;
   QVariantMap states;
+  QSet<uint32_t> hidden;
   auto keys=tunnelDevices_.keys();keys.sort();
   for(const auto& key:keys){
     const auto d=tunnelDevices_.value(key);const auto fix=tunnelFixes_.constFind(key);
     const auto nav=navigation_.constFind(key);
     const bool navigating=d.role==TunnelRole::Robot && nav!=navigation_.cend() && nav->active();
     if(imuDebug_ && d.role==TunnelRole::Robot && !navigating) continue;
-    if((!navigating && !d.confirmed && fix==tunnelFixes_.cend())||tunnelConflictingKeys_.contains(key))continue;
+    if(d.positionExpired || (!navigating && !d.confirmed && fix==tunnelFixes_.cend())||tunnelConflictingKeys_.contains(key))continue;
     bool ok=false;const auto uuid=key.right(6).toUpper();const auto addr=uuid.toUInt(&ok,16);if(!ok)continue;
+    if (d.hiddenOnMap) hidden.insert(addr);
     states.insert(uuid, fusionDeviceState(false, tunnelOnlineIps_.contains(key)));
     const auto pos=navigating?nav->displayed():d.confirmed?d.position:fix->position;
     const bool robot=d.role==TunnelRole::Robot;
     QJsonObject item{{"uuid",uuid},{"x",pos.x()},{"y",pos.y()},{"z",d.height},{"confirmed",d.confirmed},{"robot",robot},{"stale",robot&&fix!=tunnelFixes_.cend()&&QDateTime::currentMSecsSinceEpoch()-fix->updatedMs>15000}};
     if(navigating) {
-      item["stale"]=!nav->fresh(QDateTime::currentMSecsSinceEpoch());
-      item["updatedMs"]=(nav->debug?nav->received:nav->lastGood);
+      item["stale"]=!nav->fresh(navigationNow());
+      item["updatedMs"]=navigationWallTime(nav->debug?nav->received:nav->lastGood);
     }
+    if(!d.optimizationBatch.isEmpty() && d.confirmed) item["optimized"]=true;
     if(d.confirmed&&!robot){anchors.append(item);xyz.emplace_back(pos.x(),pos.y(),d.height);addresses.push_back(addr);}
     if(d.role!=TunnelRole::InitialAnchor)points.append(item);
   }
   const bool statesChanged = uwbView_->property("fusionDeviceStates").toMap() != states;
+  const bool visibilityChanged = uwbView_->property("fusionHiddenAddresses").value<QSet<uint32_t>>() != hidden;
+  if (visibilityChanged) uwbView_->setProperty("fusionHiddenAddresses", QVariant::fromValue(hidden));
   if (statesChanged) uwbView_->setProperty("fusionDeviceStates", states);
   const auto sig=QJsonDocument(anchors).toJson(QJsonDocument::Compact);
   if(uwbView_->property("stationSignature").toByteArray()!=sig){
     uwbView_->setProperty("stationSignature",sig);
     uwbView_->setStations(xyz,addresses);uwbViewConfigApplied_=!xyz.empty();
     if(!uwbView_->isHistoryDisplayed())uwbView_->showLiveAdvancingStations();
-  } else if (statesChanged && !uwbView_->isHistoryDisplayed()) {
+  } else if ((statesChanged || visibilityChanged) && !uwbView_->isHistoryDisplayed()) {
     uwbView_->showLiveAdvancingStations();
   }
   uwbView_->setAdvancingStations(points);

@@ -317,6 +317,8 @@ struct UwbView::Impl : public IHistoryProvider {
     }
 #ifdef DSS_UWB_ONLY
     QJsonArray advancingStations;
+    QJsonArray remeasurePreview;
+    bool remeasurePreviewActive = false;
     QMap<uint32_t,QSet<uint32_t>> localPeers;
 #endif
     void refreshGraphs(const uwb::SolveResult& r,
@@ -349,10 +351,15 @@ struct UwbView::Impl : public IHistoryProvider {
             recordDisplayWithoutExcitation(live, &displayed, &displayStationAddrs);
         }
 #ifdef DSS_UWB_ONLY
-        QSet<QString> candidates, confirmed, robots, staleRobots;
+        QSet<QString> candidates, confirmed, optimized, robots, staleRobots;
         QHash<QString, QJsonObject> fixesByUuid;
         if (!stationAddrsOverride) {
-            for (const auto& entry : advancingStations) {
+            // Replace only the display copy, even for a batch with no fixes.
+            if (remeasurePreviewActive) {
+                displayed = {};
+                displayStationAddrs.clear();
+            }
+            for (const auto& entry : remeasurePreviewActive ? remeasurePreview : advancingStations) {
                 const auto fix = entry.toObject();
                 const QString uuid = fix.value("uuid").toString();
                 fixesByUuid.insert(uuid, fix);
@@ -382,11 +389,29 @@ struct UwbView::Impl : public IHistoryProvider {
                 }
                 displayed.stations.push_back(position);
                 displayStationAddrs.push_back(addr);
+                if (fix.value("initial").toBool()) continue;
                 (fix.value("confirmed").toBool() ? confirmed : candidates).insert(uuid);
+                if (fix.value("optimized").toBool()) optimized.insert(uuid);
             }
         }
-        planar->setAdvancingStyles(candidates, confirmed);
-        scatter->setAdvancingStyles(candidates, confirmed);
+        // Hide only the live display copy. Keep station inputs and archived frames intact.
+        if (!stationAddrsOverride && !remeasurePreviewActive) {
+            const auto hidden = self->property("fusionHiddenAddresses").value<QSet<uint32_t>>();
+            for (size_t i = displayStationAddrs.size(); i-- > 0;) {
+                if (!hidden.contains(displayStationAddrs[i])) continue;
+                displayStationAddrs.erase(displayStationAddrs.begin() + i);
+                displayed.stations.erase(displayed.stations.begin() + i);
+            }
+            for (size_t i = displayed.tagAddrs.size(); i-- > 0;) {
+                if (!hidden.contains(displayed.tagAddrs[i])) continue;
+                displayed.tagAddrs.erase(displayed.tagAddrs.begin() + i);
+                if (i < displayed.tags.size()) displayed.tags.erase(displayed.tags.begin() + i);
+                if (i < displayed.tagErrors.size()) displayed.tagErrors.erase(displayed.tagErrors.begin() + i);
+                if (i < displayed.tagConnectionCounts.size()) displayed.tagConnectionCounts.erase(displayed.tagConnectionCounts.begin() + i);
+            }
+        }
+        planar->setAdvancingStyles(candidates, confirmed, optimized);
+        scatter->setAdvancingStyles(candidates, confirmed, optimized);
 #endif
         const std::vector<QVector3D> stations = toQt(displayed.stations);
         const std::vector<QVector3D> tags = toQt(displayed.tags);
@@ -1376,6 +1401,7 @@ UwbView::UwbView(QWidget* parent) : QWidget(parent), d_(new Impl) {
     auto* menu = new QMenu(more);
     menu->addAction(QStringLiteral("测距检查"), this, [this] { d_->showRangeDiagnostics(); });
     auto* debug = menu->addAction(QStringLiteral("Debug 模式"));
+    debug->setObjectName("positionDebug");
     debug->setCheckable(true);
     connect(debug, &QAction::toggled, this, &UwbView::debugModeChanged);
     more->setMenu(menu);
@@ -1867,6 +1893,13 @@ QJsonArray UwbView::displayedDevicePoints() const {
 void UwbView::setAdvancingStations(const QJsonArray& stations) {
     if (d_->advancingStations == stations) return;
     d_->advancingStations = stations;
+    if (!d_->historyDisplayed) showLiveAdvancingStations();
+}
+
+void UwbView::setRemeasurePreview(const QJsonArray& stations, bool active) {
+    if (d_->remeasurePreviewActive == active && d_->remeasurePreview == stations) return;
+    d_->remeasurePreviewActive = active;
+    d_->remeasurePreview = stations;
     if (!d_->historyDisplayed) showLiveAdvancingStations();
 }
 

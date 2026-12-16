@@ -10,6 +10,29 @@ config DSS_MODULE_TEST
 
 endmenu
 
+menu "DSS IMU acquisition"
+
+config DSS_IMU_FIFO
+    bool "Use MPU-6050 FIFO for IMU sampling"
+    default n
+    help
+        Enable only on boards verified to use an MPU-6050 (WHO_AM_I 0x68).
+        The default reads the latest snapshot periodically. FIFO mode keeps
+        six axes and temperature at the requested rate, even when the host
+        task wakes late. Other supported chip IDs keep the snapshot mode.
+
+config DSS_IMU_INT_GPIO
+    int "MPU-6050 data-ready GPIO (-1 for periodic FIFO reads)"
+    depends on DSS_IMU_FIFO
+    range -1 48
+    default -1
+    help
+        Set only after checking the actual wiring, pin ownership and voltage.
+        Requires an otherwise unused input connected to the MPU INT output.
+        Active high, push-pull. With no interrupt wire, keep this at -1.
+
+endmenu
+
 menu "DSS debug options"
 
 config DSS_STATE_MACHINE_DEBUG_LOG

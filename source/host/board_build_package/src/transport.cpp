@@ -1291,6 +1291,7 @@ void SplitBackendServer::parse_fast(const std::string& ip,uint64_t session,const
 }
 
 void SplitBackendServer::rx_handle_sensors_bytes(const std::string& ip, uint64_t session_id, const uint8_t* data, size_t len){
+  if (current_sensor_session(ip) != session_id) return;
   SlidingByteBuffer buf;
   std::vector<uint8_t> imuTail;
   auto commitBuffer = [&] {
@@ -1357,6 +1358,7 @@ void SplitBackendServer::rx_handle_sensors_bytes(const std::string& ip, uint64_t
       ev["event"] = sample ? "imu_sample" : "imu_status";
       auto& body = ev["data"] = simple_json::object();
       body["ip"] = ip;
+      tag_sensor_session(body, session_id);
       if (sample) {
         body["seq"] = static_cast<double>(be(4,4));
         body["time_us"] = std::to_string(be(8,8));
@@ -1441,7 +1443,8 @@ void SplitBackendServer::rx_handle_sensors_bytes(const std::string& ip, uint64_t
     bool otaActive = false;
     {
       std::lock_guard<std::mutex> lk(ota_mtx_);
-      otaActive = (ota_sessions_.find(ip) != ota_sessions_.end());
+      const auto it = ota_sessions_.find(ip);
+      otaActive = it != ota_sessions_.end() && it->second.connectionId == session_id && it->second.totalPackets > 0;
     }
 
     // OTA replies are also a TCP byte stream.  The old direct recv() parsing
@@ -1469,7 +1472,7 @@ void SplitBackendServer::rx_handle_sensors_bytes(const std::string& ip, uint64_t
           return;
         }
         if (est == std::string::npos || est - start >= 32 ||
-            !try_handle_ota(ip, frameData, est + 3 - start)) {
+            !try_handle_ota(ip, session_id, frameData, est + 3 - start)) {
           scan = start + 3;
           continue;
         }
@@ -1593,7 +1596,7 @@ void SplitBackendServer::rx_handle_sensors_bytes(const std::string& ip, uint64_t
           break;
         }
         const std::vector<uint8_t> frame = buf.slice(start, totalLength);
-        if (!try_handle_sts3_status_frame(ip, frame)) {
+        if (!try_handle_sts3_status_frame(ip, session_id, frame)) {
           // CRC/field framing failure: resynchronise one byte at a time so a
           // later valid STS3/DAT frame in the same TCP read is not discarded.
           buf.erase_active(start, 1u);
@@ -1719,7 +1722,8 @@ void SplitBackendServer::rx_handle_sensors_bytes(const std::string& ip, uint64_t
       return;
     }
 
-    if (!otaActive) {
+    // UUID readback can arrive alongside a packet request or a reboot.
+    {
       while (true) {
         size_t start = find_bytes(buf, 0, "UUID", 4);
         if (start == std::string::npos) break;
@@ -1739,24 +1743,26 @@ void SplitBackendServer::rx_handle_sensors_bytes(const std::string& ip, uint64_t
             duplicateUuid = it != sensors_meta_.end() && it->second.hasUuid()
                 && normalize_uuid_hex_for_transport(it->second.uuidFull()) == normalizedFull;
           }
-          record_sensor_uuid(ip, full_hex);
-          clear_uuid_task(ip);
+          if (!record_sensor_uuid(ip, full_hex, session_id)) return;
+          clear_uuid_task(ip, session_id);
           if (duplicateUuid) {
             sb::Logger::info(std::string("[sensors] uuid read back for ") + ip + ": " + suffix6);
           } else {
             sb::Logger::info(std::string("[sensors] uuid updated for ") + ip + ": " + suffix6);
-            if (auto_ntp_after_uuid_enabled_.load()) schedule_ntp_task(ip, ntp_initial_delay_ms_.load());
+            if (auto_ntp_after_uuid_enabled_.load()) schedule_ntp_task(ip, ntp_initial_delay_ms_.load(), session_id);
           }
           simple_json::Value ev2 = simple_json::object();
           ev2["kind"] = "event"; ev2["event"] = "sensor_uuid"; ev2["data"] = simple_json::object();
           ev2["data"]["ip"] = ip; ev2["data"]["uuid_full"] = full_hex; ev2["data"]["uuid_suffix"] = suffix6;
-          ev2["data"]["connection_session_id"] = static_cast<double>(session_id);
+          tag_sensor_session(ev2["data"], session_id);
           if (!uuidDisplay.empty()) ev2["data"]["uuid_display"] = uuidDisplay;
           push_event(ev2);
         }
         buf.erase_active(start, 39);
       }
 
+    }
+    if (!otaActive) {
       size_t staScan = 0;
       while (true) {
         size_t start = std::string::npos;
@@ -1771,7 +1777,7 @@ void SplitBackendServer::rx_handle_sensors_bytes(const std::string& ip, uint64_t
         if (buf.size() >= start + 49 &&
             buf[start + 46] == 'E' && buf[start + 47] == 'S' && buf[start + 48] == 'T') {
           const std::vector<uint8_t> frame = buf.slice(start, 49);
-          if (!try_handle_sta_status_frame(ip, frame)) {
+          if (!try_handle_sta_status_frame(ip, session_id, frame)) {
             staScan = start + 1;
             continue;
           }
@@ -1782,7 +1788,7 @@ void SplitBackendServer::rx_handle_sensors_bytes(const std::string& ip, uint64_t
         if (buf.size() >= start + 23 &&
             buf[start + 20] == 'E' && buf[start + 21] == 'S' && buf[start + 22] == 'T') {
           const std::vector<uint8_t> frame = buf.slice(start, 23);
-          if (!try_handle_sta_status_frame(ip, frame)) {
+          if (!try_handle_sta_status_frame(ip, session_id, frame)) {
             staScan = start + 1;
             continue;
           }
@@ -1799,7 +1805,7 @@ void SplitBackendServer::rx_handle_sensors_bytes(const std::string& ip, uint64_t
           continue;
         }
         const std::vector<uint8_t> frame = buf.slice(start, 41);
-        if (!try_handle_sta_status_frame(ip, frame)) {
+        if (!try_handle_sta_status_frame(ip, session_id, frame)) {
           staScan = start + 1;
           continue;
         }
@@ -1950,9 +1956,9 @@ void SplitBackendServer::rx_handle_sensors_bytes(const std::string& ip, uint64_t
           if (sdArmed) cacheNormalDatFrame();
           if (!layout.valid) continue;
           if (layout.float_num == 0x18) {
-            try_handle_dat24_frame(ip, frame);
+            try_handle_dat24_frame(ip, frame, true, session_id);
           } else {
-            try_handle_dat18_frame(ip, frame);
+            try_handle_dat18_frame(ip, frame, true, session_id);
           }
           continue;
         }
@@ -1976,9 +1982,9 @@ void SplitBackendServer::rx_handle_sensors_bytes(const std::string& ip, uint64_t
           if (sdArmed) cacheNormalDatFrame();
           if (!layout.valid) continue;
           if (layout.float_num == 0x18) {
-            try_handle_dat24_frame(ip, frame);
+            try_handle_dat24_frame(ip, frame, true, session_id);
           } else {
-            try_handle_dat18_frame(ip, frame);
+            try_handle_dat18_frame(ip, frame, true, session_id);
           }
           continue;
         }
@@ -2323,9 +2329,9 @@ void SplitBackendServer::rx_handle_sensors_bytes(const std::string& ip, uint64_t
 
       if (!layout.valid) continue;
       if (layout.float_num == 0x18) {
-        try_handle_dat24_frame(ip, frame);
+        try_handle_dat24_frame(ip, frame, true, session_id);
       } else {
-        try_handle_dat18_frame(ip, frame);
+        try_handle_dat18_frame(ip, frame, true, session_id);
       }
     }
 
@@ -2341,6 +2347,7 @@ void SplitBackendServer::rx_handle_sensors_bytes(const std::string& ip, uint64_t
 
     {
       std::lock_guard<std::mutex> lk(map_mtx_);
+      if (current_sensor_session(ip) != session_id) return;
       commitBuffer();
       if (frames_extracted > 0) {
         auto &meta = sensors_meta_[ip];
@@ -2359,7 +2366,7 @@ void SplitBackendServer::rx_handle_sensors_bytes(const std::string& ip, uint64_t
                                   && (it->second.pending || it->second.active));
     }
     if (auto_ntp_after_uuid_enabled_.load() && !sdTransferActive && dat_frames_before == 0 && frames_extracted > 0 && !ntp_ok_before) {
-      schedule_ntp_task(ip, ntp_initial_delay_ms_.load());
+      schedule_ntp_task(ip, ntp_initial_delay_ms_.load(), session_id);
     }
 
     if (should_publish_device_stats(ip, false)) publish_device_stats();
@@ -2381,7 +2388,7 @@ void SplitBackendServer::rx_handle_sensors_bytes(const std::string& ip, uint64_t
       (void)try_handle_sync_result(ip, data, len);
       (void)try_handle_bat(ip, data, len);
       (void)try_handle_cfg(ip, data, len);
-      (void)try_handle_version(ip, data, len);
+      (void)try_handle_version(ip, session_id, data, len);
       (void)try_handle_timeoffset(ip, data, len);
       (void)try_forward_sta_uwb_raw(ip, data, len);
       (void)try_handle_sta_uwb(ip, data, len);

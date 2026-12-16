@@ -1,0 +1,451 @@
+#include "RobotNavigation.h"
+#include <cmath>
+#include <iostream>
+#include <limits>
+
+using Nav=RobotNavigation;
+namespace {
+int checks=0, failed=0;
+#define CHECK(expr) do { ++checks; if(!(expr)){ ++failed; std::cerr << __LINE__ << " failed " #expr << '\n'; } } while(false)
+
+struct Bench {
+    Nav n;
+    int dt;
+    qint64 now=10000, us=10000000;
+    quint32 seq;
+    explicit Bench(int hz, bool start=true, bool calibrate=true):dt(1000/hz),seq(0xffffffffu-5*hz-10) {
+        n.stage=Nav::Calibrating;
+        n.calibrationStart=now;
+        n.rate=hz; n.forward=3;
+        n.setDeviceContext("dog",true,false);
+        if(!calibrate) return;
+        for(int i=0;i<5*hz+10;++i) step();
+        CHECK(n.stage==Nav::Ready && n.up==1 && n.reference==3);
+        if(start) {
+            n.start({},0,now);
+            CHECK(n.stage==Nav::Running && std::abs(n.heading())<.01);
+        }
+    }
+    void send(quint32 id,qint64 stamp,int az=0,int gx=0) {
+        n.sample({{"seq",qint64(id)}, {"time_us",QString::number(stamp)},
+            {"ax",4096},{"ay",0},{"az",az},{"gx",gx},{"gy",0},{"gz",0}},now);
+    }
+    void step(int az=0,int host=-1,int periods=1) {
+        now+=host<0 ? periods*dt : host;
+        us+=periods*dt*1000;
+        seq+=periods;
+        send(seq,us,az);
+        if(now%100==0) n.tick(now);
+    }
+    void until(int elapsed) {
+        while(now-n.started<elapsed) step();
+    }
+    void fix(int elapsed, double x=0, int delay=100) {
+        until(elapsed+delay);
+        n.observe({x,0},.1,n.started+elapsed,now);
+    }
+};
+
+void imu(int hz) {
+    for(bool ready : {false,true}) {
+        Bench b(hz,false,ready);
+        if(!ready) for(int i=0;i<2*hz;++i) b.step();
+        const auto before=b.n.count;
+        b.n.tick(b.now+501);
+        b.step(0,600);
+        const auto expected=ready ? Nav::Ready : Nav::Calibrating;
+        CHECK(b.n.stage==expected && b.n.count>=before);
+        b.n.start({},0,b.now);
+        CHECK(b.n.stage==expected); // Host received a packet, but the device timeline is still behind.
+        for(int i=b.dt;i<600;i+=b.dt) b.step(0,0);
+        CHECK(b.n.stage==expected);
+        if(!ready) for(int i=0;i<5*hz+10-before-600/b.dt;++i) b.step();
+        CHECK(b.n.stage==Nav::Ready);
+        b.n.start({},0,b.now);
+        CHECK(b.n.stage==Nav::Running);
+    }
+    {
+        Bench b(hz,false);
+        b.n.tick(b.now+2001);
+        CHECK(b.n.stage==Nav::Failed);
+    }
+    {
+        Bench b(hz,false,false);
+        for(int i=0;i<hz;++i) b.step();
+        b.step(0,-1,2);
+        CHECK(b.n.stage==Nav::Calibrating && b.n.count==0);
+    }
+    {
+        Bench b(hz);
+        b.step(); // uint32 wrap
+        CHECK(b.n.stage==Nav::Running && b.n.firstFault.isEmpty());
+        const auto good=b.n.received;
+        b.now+=b.dt;
+        b.send(b.seq,b.us);
+        b.send(b.seq-1,b.us-b.dt*1000);
+        CHECK(b.n.stage==Nav::Running && b.n.received==good);
+        b.step(0,-1,2);
+        CHECK(b.n.stage==Nav::Running && b.n.firstFault.contains("dog") && !b.n.recoveryLog.isEmpty());
+        CHECK(b.n.takeDiagnostics().size()==2 && b.n.takeDiagnostics().isEmpty());
+        b.send(b.seq+1,b.us+3500000/hz+1);
+        CHECK(b.n.takeDiagnostics().size()==1 && b.n.takeDiagnostics().isEmpty());
+        CHECK(b.n.stage==Nav::Interrupted && !b.n.trusted(b.now));
+        b.n.observe({2,0},.1,b.now-1,b.now);
+        CHECK(!b.n.fresh(b.now));
+        b.n.observe({3,0},.1,b.now+100,b.now+200);
+        CHECK(b.n.fresh(b.now+200) && !b.n.headingValid(b.now+200));
+        CHECK(b.n.displayed().x()==3 && b.n.corrected==0 && b.n.lastGood==b.now+100);
+        b.n.tick(b.now+2100);
+        CHECK(b.n.fresh(b.now+2100));
+        CHECK(!b.n.fresh(b.now+3101));
+        b.n.observe({4,0},.1,b.now+3500,b.now+4000);
+        b.n.setDeviceContext("dog",false,false);
+        b.n.interrupt("offline",b.now+4100);
+        CHECK(!b.n.fresh(b.now+4100));
+        b.n.setDeviceContext("dog",true,false);
+        b.n.observe({5,0},.1,b.now+4050,b.now+4200);
+        CHECK(!b.n.fresh(b.now+4200));
+    }
+    {
+        Bench b(hz);
+        b.send(b.seq+1,b.us+b.dt*1000,0,-32760);
+        CHECK(b.n.stage==Nav::Interrupted && b.n.firstFault.contains("饱和"));
+    }
+    {
+        Bench b(hz);
+        b.until(1000); b.send(1,100);
+        CHECK(b.n.stage==Nav::Interrupted);
+    }
+    {
+        Bench b(hz,false); b.step(0,-1,2);
+        CHECK(b.n.stage==Nav::Failed);
+    }
+    {
+        Bench b(hz);
+        b.step(0,-1,2); b.step(0,-1,2);
+        CHECK(b.n.stage==Nav::Interrupted);
+    }
+    {
+        Bench b(hz);
+        b.until(1000);
+        b.send(b.seq+1,b.us);
+        CHECK(b.n.stage==Nav::Interrupted);
+    }
+    {
+        Bench b(hz);
+        b.until(1000);
+        b.n.state.position.setX(std::numeric_limits<double>::quiet_NaN());
+        b.step();
+        CHECK(b.n.stage==Nav::Interrupted);
+    }
+    {
+        Bench b(hz);
+        b.n.tick(b.now+501);
+        CHECK(!b.n.trusted(b.now+501));
+        b.step(0,600);
+        CHECK(!b.n.trusted(b.now));
+        for(int i=b.dt;i<600;i+=b.dt) b.step(0,0);
+        CHECK(b.n.trusted(b.now) && !b.n.recoveryLog.isEmpty());
+        CHECK(b.n.history.back().input.ms-(b.n.history.end()-2)->input.ms==b.dt);
+        b.n.tick(b.now+2001);
+        CHECK(b.n.stage==Nav::Interrupted);
+    }
+}
+void schedules(int hz) {
+    // A failed first round cannot cancel a still-valid stationary prediction.
+    {
+        Bench b(hz);
+        b.until(1000); b.n.markMissedRound(); b.step();
+        CHECK(b.n.trusted(b.now) && b.n.headingValid(b.now));
+        b.until(8000);
+        CHECK(b.n.source==Nav::Estimate && b.n.trusted(b.now) && b.n.headingValid(b.now));
+        b.until(10000);
+        CHECK(b.n.trusted(b.now));
+        b.step();
+        CHECK(!b.n.trusted(b.now) && !b.n.headingValid(b.now));
+        b.fix(4000); // Too old for the 5 s replay buffer.
+        CHECK(!b.n.corrected && !b.n.pendingMs && !b.n.trusted(b.now));
+    }
+    // Slow scans, including a changed strategy and explicit missed rounds.
+    for(bool failedRounds : {false,true}) {
+        Bench b(hz);
+        for(int t : {1000,7000,15000,21000,29000}) {
+            if(failedRounds && t>1000) b.n.markMissedRound();
+            b.until(t+100);
+            b.n.observe({},.1,b.n.started+t,b.now,true);
+            CHECK(b.n.corrected==b.n.started+t && b.n.headingValid(b.now));
+        }
+        b.n.setExpectedPeriodMs(1000,1);
+        b.until(35100);
+        b.n.observe({},.1,b.n.started+35000,b.now,true);
+        CHECK(b.n.corrected==b.n.started+35000 && b.n.headingValid(b.now));
+    }
+
+    for(auto times : {QVector<int>{1000,7000,13000,19000},QVector<int>{1000,6800,13200,19200},
+                      QVector<int>{1000,9000,17000,25000}}) {
+        Bench b(hz); b.n.setExpectedPeriodMs(6000);
+        for(int t:times) {
+            b.fix(t);
+            CHECK(b.n.corrected==b.n.started+t && b.n.headingValid(b.now));
+        }
+    }
+    {
+        Bench b(hz); b.n.setExpectedPeriodMs(6000);
+        b.fix(1000); b.fix(13000);
+        CHECK(b.n.corrected==b.n.started+1000 && b.n.source==Nav::Uwb);
+        b.fix(13000,10); b.fix(12000,9);
+        CHECK(b.n.pendingMs==b.n.started+13000 && b.n.displayed().x()==0);
+        b.fix(19000);
+        CHECK(b.n.corrected==b.n.started+19000 && !b.n.pendingMs);
+        b.fix(25000);
+        CHECK(b.n.corrected==b.n.started+25000);
+    }
+    {
+        Bench b(hz); b.n.setExpectedPeriodMs(6000);
+        b.fix(1000); b.fix(4000,10);
+        CHECK(b.n.corrected==b.n.started+1000 && std::abs(b.n.displayed().x())<.01);
+        b.fix(7000);
+        CHECK(b.n.corrected==b.n.started+7000);
+        b.fix(13000);
+        CHECK(b.n.corrected==b.n.started+13000);
+        b.fix(19000,10); b.fix(25000,10);
+        CHECK(b.n.corrected==b.n.started+25000 && std::abs(b.n.displayed().x()-10)<.01);
+    }
+    {
+        Bench b(hz); b.n.setExpectedPeriodMs(6000);
+        b.fix(1000); b.fix(9100,.8); b.fix(15100,3.8);
+        CHECK(b.n.corrected==b.n.started+1000 && b.n.pendingMs==b.n.started+15100);
+        b.fix(21100,3.8);
+        CHECK(b.n.corrected==b.n.started+21100);
+    }
+    {
+        Bench b(hz); b.fix(1000); b.n.markMissedRound(); b.step();
+        CHECK(b.n.corrected==b.n.started+1000 && b.n.trusted(b.now) && b.n.headingValid(b.now));
+        b.fix(2000,.399);
+        CHECK(b.n.corrected==b.n.started+2000 && !b.n.pendingMs);
+    }
+    {
+        Bench b(hz); b.fix(1000); b.n.markMissedRound(); b.fix(2000,.401);
+        CHECK(b.n.corrected==b.n.started+1000 && b.n.pendingMs==b.n.started+2000);
+        b.fix(3000,.401);
+        CHECK(b.n.corrected==b.n.started+3000 && !b.n.pendingMs);
+    }
+    {
+        Bench b(hz); b.fix(1000);
+        b.fix(13000); b.fix(25000);
+        CHECK(b.n.status(b.now).contains("间隔过长") && b.n.source==Nav::Uwb);
+    }
+    {
+        Bench b(hz); b.n.setExpectedPeriodMs(6000);
+        b.n.setPredictionLimitMs(3000);
+        b.fix(1000); b.until(4100);
+        // Expiry freezes the last trusted display. The raw measurement keeps
+        // its own, earlier timestamp and cannot renew the prediction.
+        CHECK(!b.n.trusted(b.now) && b.n.measuredMs==b.n.started+1000);
+        CHECK(b.n.lastGood==b.n.started+4000 && b.n.source==Nav::Frozen);
+        b.n.observe({},-.1,b.now,b.now);
+        b.n.observe({},std::numeric_limits<double>::quiet_NaN(),b.now,b.now);
+        CHECK(b.n.corrected==b.n.started+1000);
+        b.n.observe({},.1,b.now+1,b.now+1);
+        CHECK(b.n.corrected==b.n.started+1000);
+        const auto queued=b.now+1;
+        b.step();
+        CHECK(b.n.pendingMs==queued && b.n.corrected==b.n.started+1000);
+        b.fix(5100);
+        CHECK(b.n.corrected==b.n.started+5100 && !b.n.pendingMs);
+        b.n.setPredictionLimitMs(0); b.step();
+        CHECK(b.n.source==Nav::Uwb && !b.n.headingValid(b.now));
+        b.n.interrupt("offline",b.now);
+        CHECK(!b.n.fresh(b.now));
+    }
+}
+void delayedNavigation(int hz) {
+    // A 940 ms UI stall matches the longest gap in the captured 100 Hz stream.
+    // Device samples are intact. Keep the last displayed time until the burst catches up.
+    {
+        Bench b(hz);
+        b.n.setExpectedPeriodMs(2000); // A 1690 ms interval is within the scheduled round.
+        b.fix(1000); b.until(1800);
+        const auto shown=b.n.lastGood;
+        b.n.tick(b.now+500);
+        CHECK(!b.n.waitingForImu() && b.n.headingValid(b.now+500));
+        b.n.tick(b.now+501);
+        CHECK(b.n.waitingForImu() && !b.n.headingValid(b.now+501) && b.n.lastGood==shown);
+        b.step(0,940);
+        CHECK(b.n.waitingForImu() && b.n.lastGood==shown && b.n.source==Nav::Frozen);
+        b.n.debug=true;
+        CHECK(!b.n.fresh(b.now));
+        // An observation remains queued for more than 500 ms while the device timeline is behind.
+        const auto obs=b.now-50;
+        b.n.observe({},.1,obs,b.now,true);
+        CHECK(b.n.corrected==b.n.started+1000);
+        b.step(0,600);
+        for(int elapsed=3*b.dt;elapsed<1540-200;elapsed+=b.dt) b.step(0,0);
+        CHECK(b.n.waitingForImu() && !b.n.headingValid(b.now));
+        b.step(0,0);
+        CHECK(!b.n.waitingForImu() && b.n.headingValid(b.now));
+        for(int elapsed=1540-200;elapsed<1540;elapsed+=b.dt) b.step(0,0);
+        b.n.debug=false;
+        CHECK(b.n.stage==Nav::Running && b.n.corrected==obs && b.n.lastGood==b.now);
+        CHECK(b.n.headingValid(b.now) && b.n.trusted(b.now));
+    }
+    // A host pause and a device gap of the same length are distinct failures.
+    for(const bool lostOnDevice : {false,true}) {
+        Bench b(hz);
+        b.fix(1000);
+        const auto good=b.n.corrected;
+        b.n.observe({},.1,b.now+1,b.now+1,true);
+        if(lostOnDevice) {
+            b.now+=940;
+            b.send(b.seq+1,b.us+940000);
+        } else {
+            b.step(0,2001);
+        }
+        CHECK(b.n.stage==Nav::Interrupted && !b.n.headingValid(b.now));
+        b.step();
+        b.n.observe({2,0},.1,b.now-100,b.now,true);
+        CHECK(!b.n.fresh(b.now) && b.n.corrected==good && b.n.history.empty());
+        b.n.observe({2,0},.1,b.now,b.now,true);
+        CHECK(b.n.fresh(b.now) && b.n.source==Nav::Uwb && !b.n.headingValid(b.now));
+        b.n.debug=true;
+        CHECK(!b.n.fresh(b.now));
+    }
+    // Only scheduled measurements get extended replay. A rejected sample must not
+    // consume the timestamp, reset the candidate or renew the prediction.
+    {
+        Bench b(hz);
+        b.until(11000);
+        const auto obs=b.n.started+1000;
+        b.n.observe({},.1,obs-1,b.now,true);
+        b.n.observe({},.1,obs,b.now,false);
+        b.n.observe({},.1,b.now+1,b.now,true);
+        CHECK(!b.n.corrected && !b.n.measuredMs && !b.n.pendingMs && !b.n.trusted(b.now));
+        b.n.observe({},.1,obs,b.now,true);
+        CHECK(b.n.corrected==obs && b.n.measuredMs==obs);
+        b.step();
+        CHECK(!b.n.trusted(b.now) && !b.n.headingValid(b.now));
+        b.n.observe({9,0},.1,obs,b.now,true);
+        CHECK(b.n.corrected==obs && !b.n.pendingMs && !b.n.trusted(b.now));
+    }
+    // A slow serial survey does not require a second fix if the observation
+    // agrees closely with the prediction. The next isolated jump must stay out.
+    {
+        Bench b(hz);
+        b.fix(1000);
+        b.until(19500);
+        const auto slow=b.n.started+13000;
+        b.n.observe({.02,0},.1,slow,b.now,true);
+        CHECK(b.n.corrected==slow && b.n.trusted(b.now) && b.n.headingValid(b.now));
+        b.until(31000);
+        const auto jump=b.n.started+25000;
+        b.n.observe({0,8},.1,jump,b.now,true);
+        CHECK(b.n.corrected==slow && b.n.pendingMs==jump && b.n.measuredMs==slow);
+        CHECK(std::abs(b.n.displayed().y())<.1);
+        b.n.observe({0,8},.1,jump,b.now,true);
+        b.n.observe({0,8},.1,jump-1,b.now,true);
+        CHECK(b.n.pendingMs==jump && b.n.corrected==slow);
+        b.until(39500);
+        b.n.observe({.02,0},.1,b.n.started+37000,b.now,true);
+        CHECK(b.n.corrected==slow && b.n.pendingMs==b.n.started+37000);
+        b.until(51500);
+        b.n.observe({.02,0},.1,b.n.started+49000,b.now,true);
+        CHECK(b.n.corrected==b.n.started+49000 && !b.n.pendingMs);
+        CHECK(b.n.headingValid(b.now) && std::abs(b.n.displayed().y())<.1);
+    }
+    // An isolated skipped sample at rest must not disable stationary constraints forever.
+    {
+        Bench b(hz); b.n.debug=true;
+        b.until(1000); b.step(5,-1,2);
+        for(int i=0;i<8*hz;++i) b.step(5);
+        CHECK(b.n.fresh(b.now) && std::abs(b.n.displayed().x())<.05);
+    }
+}
+void motionAndExpiry(int hz) {
+    // A sustained 0.08 m/s² start becomes a 0.16 m/s walk. Successive
+    // UWB fixes are less than 25 cm apart, despite net travel of 1.92 m.
+    {
+        Bench b(hz);
+        for(int t=b.dt;t<=14000;t+=b.dt) {
+            b.step(t>1000 && t<=3000 ? 33 : 0);
+            if(t%1000==0) {
+                const double x=t<=1000 ? 0. : t==2000 ? .04 : .16*(t*.001-2);
+                b.n.observe({x,0},.03,b.now,b.now,true);
+                CHECK(b.n.corrected==b.now);
+            }
+        }
+        CHECK(b.n.headingValid(b.now) && std::abs(b.n.displayed().x()-1.92)<.08);
+        CHECK(std::abs(b.n.state.velocity.x()-.16)<.03);
+        CHECK(std::abs(b.n.inertial.position.x()-1.92)<.1);
+    }
+    // A single outlier at rest must not remove the startup constraint forever.
+    {
+        Bench b(hz);
+        b.until(1000); b.step(209); b.until(8500);
+        CHECK(b.n.headingValid(b.now) && std::abs(b.n.displayed().x())<.02);
+        CHECK(std::abs(b.n.inertial.position.x())<.02);
+    }
+    // The same UWB location is crossed in opposite directions. Force
+    // re-acquisition after a large offset. The second fix arrives 3 s late.
+    {
+        Bench b(hz);
+        for(int t=b.dt;t<=10000;t+=b.dt) {
+            b.step(t>1000 && t<=2000 ? 418 : t>5000 && t<=6000 ? -835 : 0);
+            if(t==4000) {
+                b.n.observe({10.5,0},.1,b.now,b.now,true);
+                CHECK(!b.n.corrected && b.n.pendingMs==b.now);
+            }
+        }
+        b.n.observe({10.5,0},.1,b.n.started+7000,b.now,true);
+        CHECK(b.n.corrected==b.n.started+7000 && !b.n.pendingMs);
+        CHECK(std::abs(b.n.state.velocity.x()+1)<.06);
+        CHECK(std::abs(b.n.state.position.x()-7.5)<.1);
+        CHECK(std::abs(b.n.inertial.position.x()+.5)<.1);
+    }
+    // A trusted estimate later than the last fix must not rewind on expiry.
+    {
+        Bench b(hz); b.n.setPredictionLimitMs(3000);
+        for(int t=b.dt;t<=7000;t+=b.dt) {
+            b.step(t>1000 && t<=2000 ? 209 : 0);
+            if(t==2000 || t==4000) b.n.observe({.5*(t*.001-1.5),0},.1,b.now,b.now,true);
+        }
+        CHECK(b.n.headingValid(b.now) && std::abs(b.n.displayed().x()-2.75)<.1);
+        const auto before=b.n.displayed();
+        const auto stamp=b.n.lastGood;
+        b.until(9000);
+        CHECK(!b.n.trusted(b.now) && !b.n.headingValid(b.now));
+        CHECK(b.n.source==Nav::Frozen && b.n.displayed()==before && b.n.lastGood==stamp);
+        CHECK(b.n.measuredMs==b.n.started+4000 && b.n.status(b.now).contains("推算时限"));
+    }
+}
+void straight(int hz) {
+    {
+        Bench b(hz); b.n.debug=true;
+        for(int i=0;i<8*hz;++i) b.step(5);
+        CHECK(b.n.headingValid(b.now) && b.n.fresh(b.now));
+        CHECK(std::abs(b.n.displayed().x())<.05 && b.n.inertial.velocity.length()<.01);
+    }
+    Bench b(hz);
+    for(int t=b.dt;t<=12100;t+=b.dt) {
+        b.step(t<=1000?0:t<=1500?835:t<=6500?0:t<=7000?-835:0);
+        if(t>=1100 && t%1000==100) {
+            int s=t/1000;
+            b.fix(s*1000,s==1?0:s>=7?5.5:s-1.25);
+            CHECK(b.n.corrected==b.n.started+s*1000);
+        }
+        if(t==5000) {
+            CHECK(std::abs(b.n.state.velocity.x()-1)<.1);
+            CHECK(std::abs(b.n.inertial.velocity.x()-1)<.1);
+        }
+    }
+    CHECK(std::abs(b.n.displayed().x()-5.5)<.1);
+    b.n.debug=true;
+    CHECK(std::abs(b.n.displayed().x()-5.5)<.1);
+    std::cout << hz << " Hz straight final " << b.n.displayed().x() << " m\n";
+}
+}
+int main() {
+    for(int hz:{100,200}) { imu(hz); schedules(hz); straight(hz); }
+    for(int hz:{100,200}) { delayedNavigation(hz); motionAndExpiry(hz); }
+    std::cout << checks << " checks, " << failed << " failures\n";
+    return failed!=0;
+}

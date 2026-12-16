@@ -8,6 +8,7 @@
 #include <QHostAddress>
 #include <QTabBar>
 #include <QSettings>
+#include "TunnelRounds.h"
 
 void AppWindow::installFusionPages() {
   auto* tabs = tunnelTabs_;
@@ -87,7 +88,16 @@ void AppWindow::installFusionPages() {
   auto* width=number(tr("两侧天线有效宽度（0 关闭）"),"Fusion/width",0,500,0);
   width->setObjectName("fusionSettingsWidth");
   auto* residual=number(tr("最大测距残差"),"Fusion/residual",0.01,20,0.5);
-  auto* repeat=number(tr("三轮坐标最大偏差"),"Fusion/repeat",0.01,20,0.75);
+  auto* rounds = new QSpinBox;
+  rounds->setObjectName("advancingRounds");
+  rounds->setRange(tunnel_rounds::defaultCount, tunnel_rounds::maximumCount);
+  auto updateRequired = [rounds](int count) {
+    rounds->setSuffix(tr(" 轮（至少 %1 轮合格）").arg(tunnel_rounds::required(count)));
+  };
+  connect(rounds, &QSpinBox::valueChanged, rounds, updateRequired);
+  updateRequired(rounds->value());
+  f->addRow(tr("推进基站测量轮数（全局）"), rounds);
+  auto* repeat=number(tr("合格轮次坐标最大偏差"),"Fusion/repeat",0.01,20,0.75);
   auto* interval=new QSpinBox;interval->setRange(250,60000);interval->setSuffix(" ms");interval->setValue(cfg.value("Fusion/interval",1000).toInt());f->addRow(tr("跟踪定时周期"),interval);
   auto* fast=new QCheckBox(tr("快速实时定位（仅机器狗跟踪）"));f->addRow(fast);
   auto* samples=new QComboBox;samples->addItems({"1","3","5","7"});f->addRow(tr("目标样本数 N"),samples);
@@ -96,7 +106,11 @@ void AppWindow::installFusionPages() {
   auto* stall=milliseconds(50,tr("无进展超时 T"));auto* grace=milliseconds(0,tr("失败确认窗口 W"));
   auto* defaults=new QPushButton(tr("填入默认值"));auto* apply=new QPushButton(tr("应用定位参数"));f->addRow(defaults,apply);
   auto* hint=new QLabel(tr("有效宽度为两侧天线间距，不是隧道直径。跟踪周期不代表实际测距耗时。"));hint->setWordWrap(true);f->addRow(hint);
-  connect(defaults,&QPushButton::clicked,constraints,[=]{width->setValue(0);residual->setValue(0.5);repeat->setValue(0.75);interval->setValue(1000);fast->setChecked(false);samples->setCurrentText("3");failures->setValue(5);stall->setValue(100);grace->setValue(100);});
+  connect(defaults,&QPushButton::clicked,constraints,[=]{
+    rounds->setValue(tunnel_rounds::defaultCount);
+    width->setValue(0);residual->setValue(0.5);repeat->setValue(0.75);interval->setValue(1000);
+    fast->setChecked(false);samples->setCurrentText("3");failures->setValue(5);stall->setValue(100);grace->setValue(100);
+  });
   connect(apply,&QPushButton::clicked,constraints,[=,this]{
     if(tunnelMeasuring_){hint->setText(tr("正在测距，请在本轮结束后应用。"));return;}
     QSettings s(workSettings(),QSettings::IniFormat);s.setValue("Fusion/width",width->value());s.setValue("Fusion/residual",residual->value());s.setValue("Fusion/repeat",repeat->value());s.setValue("Fusion/interval",interval->value());
@@ -104,14 +118,23 @@ void AppWindow::installFusionPages() {
     s.setValue("Fusion/fast",fast->isChecked());s.setValue("Fusion/N",samples->currentText().toInt());s.setValue("Fusion/F",failures->value());s.setValue("Fusion/T",stall->value());s.setValue("Fusion/W",grace->value());s.sync();
     if(s.status()!=QSettings::NoError){hint->setText(tr("保存失败"));return;}
     if(auto* w=findChild<QDoubleSpinBox*>("fusionPanelWidth"))w->setValue(width->value());
-    tunnelTrackingTimer_->setInterval(interval->value());hint->setText(tr("已保存，下一轮使用新参数。"));
+    tunnelTrackingTimer_->setInterval(interval->value());
+    QSettings global("dss","uwb_station_fusion");
+    global.setValue(tunnel_rounds::settingsKey, rounds->value());
+    global.sync();
+    if (global.status()!=QSettings::NoError) {
+      hint->setText(tr("工作区参数已保存，全局测量轮数保存失败。"));
+      return;
+    }
+    hint->setText(tr("已保存，下一次定位生效。推进基站测量轮数适用于所有工程和自由模式。"));
   });
   auto reload=[=,this]{QSettings s(workSettings(),QSettings::IniFormat);
+    rounds->setValue(tunnel_rounds::configuredCount());
     fast->setChecked(s.value("Fusion/fast",false).toBool());samples->setCurrentText("3");samples->setCurrentText(s.value("Fusion/N",3).toString());failures->setValue(s.value("Fusion/F",5).toInt());stall->setValue(s.value("Fusion/T",100).toInt());grace->setValue(s.value("Fusion/W",100).toInt());
     width->setValue(s.value("Fusion/width",0).toDouble());residual->setValue(s.value("Fusion/residual",0.5).toDouble());repeat->setValue(s.value("Fusion/repeat",0.75).toDouble());interval->setValue(s.value("Fusion/interval",1000).toInt());
     if(auto* w=findChild<QDoubleSpinBox*>("fusionPanelWidth"))w->setValue(width->value());
     if(auto* h=findChild<QDoubleSpinBox*>("advancingHeight")){QSignalBlocker block(h);h->setValue(s.value("Fusion/advancingHeight",0).toDouble());}
-    hint->setText(tr("当前工作区定位参数，应用后下一轮生效。"));
+    hint->setText(tr("推进基站测量轮数适用于所有工程和自由模式，其他定位参数按工作区保存。"));
   };connect(this,&AppWindow::workspaceChanged,body,reload);reload();
   tabs->setCurrentWidget(tunnelMapPage_);
 }
