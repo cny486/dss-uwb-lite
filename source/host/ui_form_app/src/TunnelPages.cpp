@@ -12,6 +12,7 @@
 #include <QApplication>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QSpinBox>
 #include <QDateTime>
 #include <QDialog>
 #include <QDialogButtonBox>
@@ -703,11 +704,12 @@ void AppWindow::createTunnelDeviceRow(int row, const QString& ip, const QString&
     controls->setObjectName("imuControls");
     auto* bar = new QHBoxLayout(controls);
     bar->setContentsMargins(0,0,0,0);
-    auto* rate = new QComboBox(controls);
-    for (int hz : {10,20,50,100,200}) rate->addItem(tr("%1 Hz").arg(hz),hz);
-    rate->setCurrentIndex(rate->findData(robotImu_.value(key).selectedHz));
-    connect(rate,&QComboBox::currentIndexChanged,controls,[this,rate,key]{
-      robotImu_[key].selectedHz = rate->currentData().toInt();
+    auto* rate = new QSpinBox(controls);
+    rate->setRange(1,2000);
+    rate->setSuffix(" Hz");
+    rate->setValue(robotImu_.value(key).selectedHz);
+    connect(rate,&QSpinBox::valueChanged,controls,[this,key](int hz){
+      robotImu_[key].selectedHz = hz;
     });
     rate->setAccessibleName(tr("IMU 上报频率"));
     bar->addWidget(rate);
@@ -715,19 +717,11 @@ void AppWindow::createTunnelDeviceRow(int row, const QString& ip, const QString&
       if (epoch != projectEpoch_ || !lastSensors_.contains(ip) || tunnelOnlineIps_.value(key) != ip ||
           tunnelKeyForIp(ip) != key || !projectAllows(ip) || tunnelConflictingKeys_.contains(key) ||
           tunnelOtaBusy(key) || tunnelUuidUpdates_.contains(ip)) return;
-      auto& state = robotImu_[key];
-      if (state.deadline) return;
-      state.pendingHz = hz;
-      state.deadline = QDateTime::currentMSecsSinceEpoch()+3000;
-      state.error.clear();
-      QByteArray cmd("IMUC");
-      cmd.append(char(hz)); // remaining seven little-endian bytes are zero-filled
-      sendTunnelExactAt(ip,cmd,"tunnel-imu-"+ip);
-      refreshRobotImu();
+      requestImu(key,hz);
     };
     auto* start = new QPushButton(tr("上传/调频"),controls);
     auto* stop = new QPushButton(tr("停止"),controls);
-    connect(start,&QPushButton::clicked,controls,[rate,apply]{ apply(rate->currentData().toInt()); });
+    connect(start,&QPushButton::clicked,controls,[rate,apply]{ apply(rate->value()); });
     connect(stop,&QPushButton::clicked,controls,[apply]{ apply(0); });
     auto* navigation = new QPushButton(tr("IMU 标定"),controls);
     connect(navigation,&QPushButton::clicked,this,[this,key]{openNavigation(key);});

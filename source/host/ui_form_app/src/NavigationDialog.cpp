@@ -13,7 +13,9 @@ void AppWindow::requestImu(const QString& key,int hz) {
     imu.pendingHz=hz;
     imu.deadline=QDateTime::currentMSecsSinceEpoch()+3000;
     imu.error.clear();
-    QByteArray cmd("IMUC"); cmd.append(char(hz));
+    QByteArray cmd("IMUC");
+    cmd.append(char(hz & 255));
+    cmd.append(char(hz >> 8));
     sendTunnelExactAt(ip,cmd,"tunnel-imu-"+ip);
     refreshRobotImu();
 }

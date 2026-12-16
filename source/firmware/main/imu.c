@@ -23,8 +23,17 @@ static esp_timer_handle_t timer;
 static i2c_master_bus_handle_t bus;
 static i2c_master_dev_handle_t device;
 static uint32_t epoch, sequence;
-static uint8_t chip_id;
 static uint16_t rate;
+static int64_t origin_us;
+static uint64_t slot;
+static uint8_t batch[8 * 33];
+static size_t used;
+
+static void flush_samples(void)
+{
+    if (used) tcp_queue_session_frame(batch, used, epoch);
+    used = 0;
+}
 
 static bool connected(uint32_t expected)
 {
@@ -54,6 +63,7 @@ static esp_err_t power(uint8_t value)
 static void stop(void)
 {
     if (rate) esp_timer_stop(timer);
+    used = 0;
     rate = 0;
     if (device) {
         power(0x40); // SLEEP
@@ -66,7 +76,7 @@ static void stop(void)
     }
 }
 
-static uint8_t start_sensor(void)
+static uint8_t start_sensor(uint16_t hz)
 {
     const i2c_master_bus_config_t cfg = {
         .i2c_port = I2C_NUM_1, .sda_io_num = GPIO_NUM_17, .scl_io_num = GPIO_NUM_18,
@@ -81,16 +91,14 @@ static uint8_t start_sensor(void)
             continue;
         }
         const i2c_device_config_t dev = {
-            .dev_addr_length = I2C_ADDR_BIT_LEN_7, .device_address = addr, .scl_speed_hz = 100000,
+            .dev_addr_length = I2C_ADDR_BIT_LEN_7, .device_address = addr, .scl_speed_hz = hz > 200 ? 400000 : 100000,
         };
         if (i2c_master_bus_add_device(bus, &dev, &device) != ESP_OK) return IMU_RESOURCE;
         uint8_t id = 0;
         esp_err_t rc = read_regs(REG_ID, &id, 1);
         printf("IMU 0x%02x WHO_AM_I=0x%02x %s\n", addr, id, esp_err_to_name(rc));
-        if (rc == ESP_OK && (id == 0x68 || id == 0x70)) {
-            chip_id = id;
-            break;
-        }
+        // Module revisions can change WHO_AM_I. Verify configuration below.
+        if (rc == ESP_OK) break;
         i2c_master_bus_rm_device(device);
         device = NULL;
     }
@@ -98,13 +106,14 @@ static uint8_t start_sensor(void)
     vTaskDelay(pdMS_TO_TICKS(110));
     if (power(1) != ESP_OK) return IMU_IO; // PLL X gyro
     vTaskDelay(pdMS_TO_TICKS(50));
-    // RM-MPU-6000A: 1 kHz internal sampling, DLPF 3, +/-1000 dps, +/-8 g.
-    // Poll the latest snapshot independently of the sensor oscillator.
-    const uint8_t setup[] = {REG_DIV, 0, 3, 0x10, 0x10};
+    // MPU6050: only write 0x19..0x1c. DLPF=0 enables 8 kHz gyro
+    // updates, but acceleration remains at 1 kHz even in this mode.
+    const uint8_t setup[] = {REG_DIV, 0, hz > 1000 ? 0 : 3, 0x10, 0x10};
+    const size_t n = sizeof(setup) - 1;
     uint8_t check[4];
-    if (i2c_master_transmit(device, setup, sizeof(setup), 30) != ESP_OK ||
-        read_regs(REG_DIV, check, sizeof(check)) != ESP_OK ||
-        memcmp(check, setup + 1, sizeof(check))) return IMU_IO;
+    if (i2c_master_transmit(device, setup, n + 1, 30) != ESP_OK ||
+        read_regs(REG_DIV, check, n) != ESP_OK ||
+        memcmp(check, setup + 1, n)) return IMU_IO;
     return IMU_OK;
 }
 
@@ -118,11 +127,9 @@ static void configure(imu_command_t cmd)
     if (!connected(cmd.epoch)) return;
     if (epoch != cmd.epoch) stop();
     epoch = cmd.epoch;
-    switch (cmd.hz) {
-    case 0: stop(); respond(IMU_OK, 0, epoch); return;
-    case 10: case 20: case 50: case 100: case 200: break;
-    default: respond(IMU_INVALID, rate, epoch); return;
-    }
+    if (cmd.hz > 2000) { respond(IMU_INVALID, rate, epoch); return; }
+    if (rate) flush_samples();
+    if (!cmd.hz) { stop(); respond(IMU_OK, 0, epoch); return; }
     if (!timer) {
         const esp_timer_create_args_t args = {
             .callback = tick, .arg = xTaskGetCurrentTaskHandle(), .name = "imu",
@@ -133,11 +140,13 @@ static void configure(imu_command_t cmd)
             return;
         }
     }
+    if (rate && ((rate > 200) != (cmd.hz > 200) ||
+                 (rate > 1000) != (cmd.hz > 1000))) stop();
     if (rate) {
         esp_timer_stop(timer);
         rate = 0;
     } else {
-        uint8_t status = start_sensor();
+        uint8_t status = start_sensor((uint16_t)cmd.hz);
         if (status != IMU_OK || !connected(epoch)) {
             stop();
             respond(status, 0, epoch);
@@ -145,7 +154,9 @@ static void configure(imu_command_t cmd)
         }
         sequence = 0;
     }
-    if (esp_timer_start_periodic(timer, 1000000U / cmd.hz) != ESP_OK) {
+    origin_us = esp_timer_get_time();
+    slot = 1;
+    if (esp_timer_start_once(timer, (1000000U + cmd.hz - 1) / cmd.hz) != ESP_OK) {
         stop();
         respond(IMU_RESOURCE, 0, epoch);
         return;
@@ -156,6 +167,19 @@ static void configure(imu_command_t cmd)
 
 static void sample(void)
 {
+    // Absolute deadlines avoid accumulated rounding errors at arbitrary rates.
+    const int64_t now = esp_timer_get_time();
+    const uint64_t due = (uint64_t)(now - origin_us) * rate / 1000000ULL;
+    if (due < slot) return; // stale notification after a rate change
+    sequence += (uint32_t)(due - slot);
+    slot = due + 1;
+    const int64_t next = origin_us + (slot * 1000000ULL + rate - 1) / rate;
+    const int64_t delay = next - esp_timer_get_time();
+    if (esp_timer_start_once(timer, delay > 0 ? delay : 1) != ESP_OK) {
+        stop();
+        respond(IMU_RESOURCE, 0, epoch);
+        return;
+    }
     uint8_t data[14];
     if (read_regs(REG_ACCEL, data, sizeof(data)) != ESP_OK) {
         stop();
@@ -168,15 +192,18 @@ static void sample(void)
     for (unsigned i = 0; i < 8; ++i) frame[15-i] = us >> (8*i);
     memcpy(frame + 16, data, 6);
     memcpy(frame + 22, data + 8, 6);
-    // IMUD temperature is signed centi-degrees Celsius for both chip families.
+    // MPU6050 temperature in signed centi-degrees, independent of ID.
     const int32_t raw = (int16_t)((data[6] << 8) | data[7]);
-    const uint16_t temp = (uint16_t)(chip_id == 0x70 ? 2100 + raw * 10000 / 33387
-                                                     : 3653 + raw * 100 / 340);
+    const uint16_t temp = (uint16_t)(3653 + raw * 100 / 340);
     frame[28] = temp >> 8;
     frame[29] = temp & 255;
     memcpy(frame + 30, "EOF", 3);
     ++sequence; // A full TX queue produces a visible gap, never a blocking retry.
-    if (connected(epoch)) tcp_queue_session_frame(frame, sizeof(frame), epoch);
+    if (!connected(epoch)) return;
+    memcpy(batch + used, frame, sizeof(frame));
+    used += sizeof(frame);
+    // At most eight samples per queue entry; keep low rates immediate.
+    if (used >= sizeof(frame) * ((rate + 249U) / 250U)) flush_samples();
 }
 
 static void imu_task(void *arg)
@@ -188,7 +215,8 @@ static void imu_task(void *arg)
         imu_command_t cmd;
         if (events & 2) {
             while (xQueueReceive(commands, &cmd, 0) == pdTRUE) configure(cmd);
-        } else if (rate) {
+        }
+        if ((events & 1) && rate && !esp_timer_is_active(timer)) {
             sample();
         }
     }

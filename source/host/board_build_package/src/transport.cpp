@@ -1367,7 +1367,7 @@ void SplitBackendServer::rx_handle_sensors_bytes(const std::string& ip, uint64_t
         }
       } else {
         const int hz = static_cast<int>(be(5,2));
-        if (buf[start+4] > 3 || (hz && hz != 10 && hz != 20 && hz != 50 && hz != 100 && hz != 200)) return false;
+        if (buf[start+4] > 3 || hz > 2000) return false;
         body["status"] = static_cast<int>(buf[start+4]);
         body["hz"] = hz;
       }
