@@ -7,4 +7,10 @@
 - `include/RobotNavigation.h:51–54`、`src/RobotNavigation.cpp:154–235` 按设备时间统计实测频率，低频放宽启动及运行新鲜度，高于 200 Hz 接受有界短缺口。标定至少 5 秒且样本数不低于 rate×4，另检振动及轴向。保留积压恢复、回放修正及 UWB 回退。高频回放上限为 12×rate+2 个快照，实际内存及吞吐待验。
 - `src/AppWindow.cpp:14676–14688` 等待主动停传时成功返回 0 Hz 调用 `src/NavigationDialog.cpp:40–48` 释放会话，仅撤销融合代开的跟踪；其他错误或频率异常进入中断处理。
 
+## IMU-003 · 双模式
+
+- `src/NavigationDialog.cpp:71–78,167–232` 默认实时，独立 UWB 选项；分段至少 20 Hz。`src/TunnelPages.cpp:1182–1185` 纯 IMU 不随 UWB 跟踪关闭。
+- `include/SegmentIntegrator.h:38–92,124–200` 预留 0.5 秒，静止至少 0.8 秒和 8 帧，双端零偏与重力约束，线性去除终速残差。疑似匀速继续等待；含预缓存和确认在内超过 20 秒、缺样或异常拒绝提交。
+- `src/RobotNavigation.cpp:275–293,476–526` 实时/分段并行，分段只在结算时可用最近 500 ms 内已接受且距离 ≤0.75 m 的 UWB 点等权纠偏，不重复叠加。纯 IMU DEBUG 独立轨迹。[模拟验证](../verification/IMU-003.md)。
+
 [原验证报告](../verification/IMU-001.md) · [吞吐问题](../issues/ISSUE-001.md)。历史实测不能替代合并后的实板验证。

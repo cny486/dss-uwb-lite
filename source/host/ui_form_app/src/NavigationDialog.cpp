@@ -68,6 +68,12 @@ void AppWindow::openNavigation(const QString& key) {
     auto* config=new QGroupBox(tr("① 起点与安装方向 · 标签中心"));
     left->addWidget(config);
     auto* form=new QFormLayout(config);
+    auto* live=new QRadioButton(tr("实时定位"));
+    auto* segments=new QRadioButton(tr("分段定位（静止更新）"));
+    live->setChecked(true);
+    form->addRow(live,segments);
+    auto* fusion=new QCheckBox(tr("启用 UWB 纠偏"));
+    fusion->setChecked(true); form->addRow(fusion);
     auto field=[&](QString caption,double max) {
         auto* spin=new QDoubleSpinBox;
         spin->setRange(-max,max); spin->setDecimals(3); form->addRow(caption,spin); return spin;
@@ -76,7 +82,7 @@ void AppWindow::openNavigation(const QString& key) {
     auto* use=new QPushButton(tr("使用当前有效 UWB 位置"));
     use->setCheckable(true);
     form->addRow(use);
-    auto* hint = new QLabel(tr("狗头沿地图 +X 填 0°，沿 +Y 填 90°。请保持静止，自动参考无法识别狗头。手填起点需等待 UWB 核对。"));
+    auto* hint = new QLabel(tr("狗头沿地图 +X 填 0°，沿 +Y 填 90°。请保持静止，自动参考无法识别狗头。分段模式请短距离移动，停稳后再继续。"));
     hint->setWordWrap(true);
     form->addRow(hint);
     const auto prefix="Navigation/"+key+"/";
@@ -104,7 +110,7 @@ void AppWindow::openNavigation(const QString& key) {
     auto* info=new QLabel; info->setWordWrap(true); info->setMinimumWidth(315); info->setTextFormat(Qt::PlainText);
     auto* progress=new QProgressBar; progress->setRange(0,5000);
     auto* calibrate=new QPushButton(tr("② 开始 / 重新静止标定（5 秒）"));
-    auto* start=new QPushButton(tr("③ 开始融合定位"));
+    auto* start=new QPushButton(tr("③ 开始定位"));
     auto* stop=new QPushButton(tr("停止融合定位"));
     auto* close=new QPushButton(tr("关闭窗口"));
     left->addWidget(calibrate); left->addWidget(progress); left->addWidget(info); left->addStretch();
@@ -112,6 +118,8 @@ void AppWindow::openNavigation(const QString& key) {
     for(auto* button:page->findChildren<QPushButton*>()) button->setAutoDefault(false);
     if(navigation_.contains(key)) {
         const auto& nav=navigation_[key];
+        segments->setChecked(nav.segmented);
+        fusion->setChecked(nav.useUwb);
         if(nav.active()) { x->setValue(nav.displayed().x()); y->setValue(nav.displayed().y()); yaw->setValue(nav.heading()); }
     }
     auto valid=[this,key,ip]{return tunnelOnlineIps_.value(key)==ip && tunnelKeyForIp(ip)==key && lastSensors_.contains(ip) &&
@@ -149,6 +157,7 @@ void AppWindow::openNavigation(const QString& key) {
         auto& n=navigation_[key]; if(n.active()) return;
         n=RobotNavigation(); n.forward=front->currentData().toInt(); n.calibrationStart=navigationNow(); n.rate=robotImu_.value(key).selectedHz;
         confirm->setChecked(false);
+        n.segmented=segments->isChecked(); n.useUwb=fusion->isChecked();
         n.debug=imuDebug_;
         n.setDeviceContext(key, true, false);
         n.setPredictionLimitMs(settings->value("Navigation/predictionMs",10000).toLongLong());
@@ -158,14 +167,24 @@ void AppWindow::openNavigation(const QString& key) {
     connect(start,&QPushButton::clicked,page,[=]{
         if(!valid() || robotImu_.value(key).deadline || use->isChecked() || !confirm->isChecked() || !navigation_.contains(key)) return;
         auto& n=navigation_[key]; if(n.stage!=RobotNavigation::Ready) return;
+        n.segmented=segments->isChecked(); n.useUwb=fusion->isChecked();
+        if(segments->isChecked() && n.rate<20) {
+            QMessageBox::information(page,tr("分段定位"),tr("请先取消标定，在设备页设置至少 20 Hz，再重新标定。建议 200 Hz。"));
+            return;
+        }
         n.start({x->value(),y->value()},yaw->value(),navigationNow());
         if(!n.active()) return;
         settings->setValue(prefix+"frontV2",n.forward);
-        n.ownsTracking=!tunnelTrackedRobots_.contains(key);
-        showFusionLocalMap(); setTunnelRobotTracking(key,true);
+        n.ownsTracking=n.useUwb && !tunnelTrackedRobots_.contains(key);
+        showFusionLocalMap();
+        if(n.useUwb) setTunnelRobotTracking(key,true);
         tunnelTabs_->setCurrentWidget(tunnelMapPage_); renderTunnelMap(true); page->accept();
     });
     connect(stop,&QPushButton::clicked,page,[=]{
+        const auto nav=navigation_.constFind(key);
+        if(nav!=navigation_.cend() && nav->segmented && nav->segment.pending &&
+           QMessageBox::question(page,tr("停止定位"),tr("当前运动段尚未完成，停止将丢弃未结算位移。仍要停止吗？"),
+                                 QMessageBox::Yes|QMessageBox::No,QMessageBox::No)!=QMessageBox::Yes) return;
         stopNavigation(key);
         use->setChecked(false); confirm->setChecked(false);
     });
@@ -184,6 +203,8 @@ void AppWindow::openNavigation(const QString& key) {
         const bool canTake=available && fresh();
         const bool canWait=available && tunnelTrackedRobots_.contains(key);
         config->setEnabled(!n.active());
+        const bool unlocked=n.stage!=RobotNavigation::Calibrating && !n.active();
+        live->setEnabled(unlocked); segments->setEnabled(unlocked); fusion->setEnabled(unlocked);
         use->setEnabled(canTake || canWait);
         if(use->isChecked()) {
             if(canTake) takeFix();
@@ -192,7 +213,7 @@ void AppWindow::openNavigation(const QString& key) {
         rate->setText(tr("%1 Hz（在设备页修改）").arg(imu.selectedHz));
         front->setEnabled(n.stage==RobotNavigation::Idle || n.stage==RobotNavigation::Failed);
         calibrate->setEnabled(available && !imu.deadline && !n.active());
-        stop->setEnabled(n.stage!=RobotNavigation::Idle); stop->setText(n.active()?tr("停止融合定位（保留 IMU 上传）"):tr("取消标定 / 更改安装配置"));
+        stop->setEnabled(n.stage!=RobotNavigation::Idle); stop->setText(n.active()?tr("停止定位（保留 IMU 上传）"):tr("取消标定 / 更改安装配置"));
         start->setEnabled(available && !imu.deadline && n.canStart(now) && !use->isChecked() && confirm->isChecked());
         progress->setValue(ready || n.stage==RobotNavigation::Running ? 5000 :
                            n.stage==RobotNavigation::Calibrating ? qBound(0,int(n.seconds*1000),4950) : 0);
@@ -206,6 +227,8 @@ void AppWindow::openNavigation(const QString& key) {
         auto axisName=[](int i){return QString(i>0?"+":"-")+QString("XYZ")[std::abs(i)-1];};
         if(ready || n.active()) msg+=tr("\n最近朝上轴 %1 · 航向参考 %2（水平投影）").arg(axisName(n.up),axisName(n.reference));
         if(n.active()) msg+=tr("\nX %1  Y %2 m").arg(n.displayed().x(),0,'f',2).arg(n.displayed().y(),0,'f',2);
+        if(n.active() && n.segmented) msg+=tr("\n实时 IMU 对照：%1, %2 m").arg(n.inertial.position.x(),0,'f',2).arg(n.inertial.position.y(),0,'f',2);
+        if(n.active() && !n.segmented) msg+=tr("\n分段对照：%1 · %2, %3 m").arg(n.segment.status).arg(n.segmentImu.x(),0,'f',2).arg(n.segmentImu.y(),0,'f',2);
         info->setText(msg);
     };
     auto* timer=new QTimer(page);

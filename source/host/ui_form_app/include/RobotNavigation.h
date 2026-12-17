@@ -6,6 +6,7 @@
 #include <QVector>
 #include <QStringList>
 #include <deque>
+#include "SegmentIntegrator.h"
 
 // One session per robot. Host milliseconds align observations; only device microseconds drive integration.
 class RobotNavigation {
@@ -43,10 +44,13 @@ public:
     bool ownsTracking = false, debug = false;
     qint64 calibrationStart = 0;
     int reference = 0;
-    QPointF displayed() const { return debug ? inertial.position : reliable; }
+    bool segmented=false, useUwb=true, endpointCorrected=false;
+    SegmentIntegrator segment;
+    QPointF segmentImu;
+    QPointF displayed() const { return debug ? (segmented ? segmentImu : inertial.position) : reliable; }
     bool fresh(qint64 now) const { return debug ? imuCurrent(now) : trusted(now); }
     bool headingValid(qint64 now) const { return imuCurrent(now) && (debug || (source==Estimate && trusted(now))); }
-    double heading() const { return (debug ? inertial : state).yaw(); }
+    double heading() const;
     bool active() const { return stage == Running || stage == Interrupted; }
     int freshMs(int minimum=500) const { return qMax(minimum,1500/qMax(1,rate)); }
     bool canStart(qint64 now) const {

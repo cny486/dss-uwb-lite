@@ -1181,7 +1181,7 @@ void AppWindow::setTunnelRobotTracking(const QString& key, bool enabled)
     }
   } else if (!enabled) {
     auto nav = navigation_.find(key);
-    if (nav != navigation_.end() && nav->active()) navigation_.erase(nav);
+    if (nav != navigation_.end() && nav->active() && nav->useUwb) navigation_.erase(nav);
     if (tunnelTrackedRobots_.remove(key) && tunnelMeasuringKey_ == key && uwbAutoSessionActive_) {
       uwbAutoCancelled_ = true;
       if (uwbWaitLoop_) uwbWaitLoop_->quit();
