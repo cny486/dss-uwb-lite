@@ -9,6 +9,37 @@
 #include <cmath>
 #include <deque>
 
+// Raw body-frame evidence independent of the attitude and velocity estimates.
+// Evaluate non-overlapping 100 ms blocks; require a stable direction across blocks.
+class RestEvidence {
+    QVector3D aMean,wMean,anchor;
+    double time=0, scatterA=0, scatterW=0, rotation=0;
+    int frames=0;
+public:
+    double stable=0;
+    size_t tail=0;
+    bool placed=false;
+    void push(QVector3D a,QVector3D w,double dt,double noiseA,double noiseW) {
+        if(w.length()>.08) rotation+=dt*w.length();
+        ++frames;
+        time+=dt;
+        const auto da=a-aMean, dw=w-wMean;
+        aMean+=da*float(dt/time); wMean+=dw*float(dt/time);
+        scatterA+=dt*QVector3D::dotProduct(da,a-aMean);
+        scatterW+=dt*QVector3D::dotProduct(dw,w-wMean);
+        if(time<.099) return;
+        if(!stable) anchor=aMean;
+        const bool steady=frames>=2 && std::abs(aMean.length()-9.80665)<.35 &&
+            (aMean-anchor).length()<.095 && wMean.length()<.015 &&
+            std::sqrt(scatterA/time)<std::clamp(1.8*noiseA,.10,.16) &&
+            std::sqrt(scatterW/time)<std::clamp(2*noiseW,.008,.015);
+        stable=steady?stable+time:0;
+        tail=steady?tail+frames:0;
+        placed=stable>=.85 && rotation>.12;
+        time=scatterA=scatterW=0; frames=0; aMean={}; wMean={};
+    }
+};
+
 // Device-time, SI units. The caller explicitly confirms the initial rest pose.
 // No position or UWB state: delta is the last committed world XY increment.
 class SegmentIntegrator {
@@ -20,6 +51,8 @@ public:
     QString status;
     QQuaternion attitude;
 
+    RestEvidence rest;
+    bool recovered=false;
     double noiseA=0, noiseW=0;
     void reset(QQuaternion q, QVector3D ba, QVector3D bg, double rmsA=0, double rmsW=0) {
         *this = SegmentIntegrator{};
@@ -38,7 +71,19 @@ public:
     // True exactly once per completed segment. A fault requires reset, since
     // subsequent increments cannot recover the missing absolute displacement.
     bool feed(QVector3D a, QVector3D w, double dt, bool gap) {
-        if (failed) return false;
+        recovered=false;
+        if (failed) {
+            // Keep the live zero-speed detector running after a rejected segment.
+            rest.push(a-accelBias,w-gyroBias,dt,noiseA,noiseW);
+            if(rest.placed) {
+                attitude=(QQuaternion::rotationTo(attitude.rotatedVector(a-accelBias).normalized(),{0,0,1})*attitude).normalized();
+                recovered=true;
+                failed=false;
+                filtered={}; gapDebt=0; rest={};
+                status=QStringLiteral("已恢复静止，上一段位移无效");
+            }
+            return false;
+        }
         if (!(dt > 0 && dt <= .1) || !std::isfinite(a.length()) ||
             !std::isfinite(w.length())) return reject(QStringLiteral("IMU 缺样、时间或数据异常"));
         // The caller already rejects long intervals and sequence jumps. Bound
@@ -79,6 +124,12 @@ public:
         elapsed += dt;
         if (elapsed > 20.) return reject(QStringLiteral("运动超时，未可靠确认静止"));
         attitude = advance(attitude,samples.back(),gyroBias);
+        rest.push(force,w-gyroBias,dt,noiseA,noiseW);
+        if (rest.placed && rest.tail<samples.size() && spin<.04f) {
+            quietCount=rest.tail;
+            quiet=rest.stable;
+            return solve();
+        }
         if (!calm) {
             quiet = 0;
             quietCount = 0;
@@ -125,13 +176,14 @@ private:
     }
     void clearSegment() {
         samples.clear();
+        if(!failed) rest={};
         pending = moving = checked = false;
         preTime = elapsed = quiet = excitation = impulse = 0;
         quietCount = 0;
     }
     bool reject(const QString& why) {
-        clearSegment();
         failed = true;
+        clearSegment();
         status = why + QStringLiteral("，未更新位置，请重新启动定位");
         return false;
     }
@@ -199,7 +251,7 @@ private:
             return reject(QStringLiteral("积分结果异常"));
         // A quiet IMU alone cannot discriminate rest from uniform motion.
         // Keep the whole segment open until a later deceleration or timeout.
-        if (peak > .035 && v.length() > .55*peak) {
+        if (!rest.placed && peak > .035 && v.length() > .55*peak) {
             status = QStringLiteral("可能匀速运动，等待减速");
             return false;
         }
@@ -214,6 +266,7 @@ private:
         attitude = endPose;
         gyroBias = endW;
         accelBias = endBa;
+        filtered={};
         clearSegment();
         status = vibration ? QStringLiteral("已静止，忽略微振动") : QStringLiteral("已静止，位移已更新");
         return !vibration;

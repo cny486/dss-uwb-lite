@@ -30,6 +30,7 @@ public:
         bool initialRest = false;
         qint64 lastMotion = 0;
         bool disturbed = false;
+        QVector3D restUp; // body-frame vertical at a confirmed stop, zero otherwise
         bool parked = false; // device-time decision, also applied on delayed UWB replay
     };
     struct Snapshot { Step input; State after; };

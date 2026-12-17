@@ -45,6 +45,10 @@ void update(State& s, int index, double innovation, double noise) {
 // should be vertical. Tilt and accelerometer bias affect the same
 // residual. Do not treat the accelerometer as an absolute tilt sensor.
 void constrainGravity(State& s, QVector3D force, double dt) {
+    // Gravity is not a position observation. Use a zero position gain
+    // (Schmidt update); retain the position covariance and update cross terms.
+    const auto position=s.position;
+    const double pxx=s.P[0][0], pxy=s.P[0][1], pyy=s.P[1][1];
     for(int k=0;k<2;++k) {
         const auto f=s.attitude.rotatedVector(force-s.ba);
         const auto R=s.attitude.toRotationMatrix();
@@ -59,6 +63,8 @@ void constrainGravity(State& s, QVector3D force, double dt) {
         for(int j=0;j<6;++j) variance+=h[j]*col[6+j];
         inject(s,col,-f[k],variance);
     }
+    s.position=position;
+    s.P[0][0]=pxx; s.P[0][1]=s.P[1][0]=pxy; s.P[1][1]=pyy;
 }
 double norm(const QPointF& xy) { return std::hypot(xy.x(),xy.y()); }
 bool finiteState(const State& s) {
@@ -68,6 +74,10 @@ bool finiteState(const State& s) {
 void predict(State& s, const RobotNavigation::Step& u, bool restConfirmed) {
     const double dt = u.dt;
     if(u.parked) {
+        if(!u.restUp.isNull()) {
+            const auto vertical=s.attitude.rotatedVector(u.restUp);
+            s.attitude=(QQuaternion::rotationTo(vertical,{0,0,1})*s.attitude).normalized();
+        }
         s.velocity={};
         return;
     }
@@ -271,8 +281,9 @@ void RobotNavigation::sample(const QJsonObject& d, qint64 now) {
     const bool wasPending=segment.pending;
     const bool settled=segment.feed(a,w,dt,gap);
     input.parked=rate>=20 && !segment.failed && !segment.pending;
-    if(input.parked && wasPending) {
+    if(input.parked && (wasPending || segment.recovered)) {
         inertial.attitude=segment.attitude;
+        input.restUp=segment.attitude.conjugated().rotatedVector({0,0,1});
         motionMean={};
     }
     if(lastMotion==input.ms) stationaryUntil=0;
