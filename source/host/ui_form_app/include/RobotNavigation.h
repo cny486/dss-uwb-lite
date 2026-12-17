@@ -30,6 +30,7 @@ public:
         bool initialRest = false;
         qint64 lastMotion = 0;
         bool disturbed = false;
+        bool parked = false; // device-time decision, also applied on delayed UWB replay
     };
     struct Snapshot { Step input; State after; };
     std::deque<Snapshot> history;

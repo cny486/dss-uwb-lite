@@ -7,6 +7,10 @@
 - `include/RobotNavigation.h:51–54`、`src/RobotNavigation.cpp:154–235` 按设备时间统计实测频率，低频放宽启动及运行新鲜度，高于 200 Hz 接受有界短缺口。标定至少 5 秒且样本数不低于 rate×4，另检振动及轴向。保留积压恢复、回放修正及 UWB 回退。高频回放上限为 12×rate+2 个快照，实际内存及吞吐待验。
 - `src/AppWindow.cpp:14676–14688` 等待主动停传时成功返回 0 Hz 调用 `src/NavigationDialog.cpp:40–48` 释放会话，仅撤销融合代开的跟踪；其他错误或频率异常进入中断处理。
 
+## IMU-004 · 自适应静止与短缺口（覆盖下述 IMU-003 缺样规则）
+
+`include/SegmentIntegrator.h:23–65,205–220` 使用标定三轴 RMS、55 ms 低通和静止窗口约束，短缺口累计按每秒 50 ms 衰减，超过 35 ms 拒绝；小于 5 mm 且峰速低于 0.035 m/s 不提交。`src/RobotNavigation.cpp:68–74,271–285,320–322` 20 Hz 以上含 20 Hz，共享静止判定并记录到回放帧，停车速度清零，停止惯性位置传播。分段检测失效时实时回到原约束。[现场验证](../verification/IMU-004.md)。
+
 ## IMU-003 · 双模式
 
 - `src/NavigationDialog.cpp:71–78,167–232` 默认实时，独立 UWB 选项；分段至少 20 Hz。`src/TunnelPages.cpp:1182–1185` 纯 IMU 不随 UWB 跟踪关闭。

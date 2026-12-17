@@ -20,13 +20,15 @@ public:
     QString status;
     QQuaternion attitude;
 
-    void reset(QQuaternion q, QVector3D ba, QVector3D bg) {
+    double noiseA=0, noiseW=0;
+    void reset(QQuaternion q, QVector3D ba, QVector3D bg, double rmsA=0, double rmsW=0) {
         *this = SegmentIntegrator{};
         if (!std::isfinite(q.length()) || q.length() < .5f ||
             !std::isfinite(ba.length()) || !std::isfinite(bg.length())) {
             reject(QStringLiteral("初始标定无效"));
             return;
         }
+        noiseA=rmsA; noiseW=rmsW;
         attitude = q.normalized();
         accelBias = ba;
         gyroBias = bg;
@@ -37,14 +39,25 @@ public:
     // subsequent increments cannot recover the missing absolute displacement.
     bool feed(QVector3D a, QVector3D w, double dt, bool gap) {
         if (failed) return false;
-        if (gap || !(dt > 0 && dt <= .1) || !std::isfinite(a.length()) ||
+        if (!(dt > 0 && dt <= .1) || !std::isfinite(a.length()) ||
             !std::isfinite(w.length())) return reject(QStringLiteral("IMU 缺样、时间或数据异常"));
+        // The caller already rejects long intervals and sequence jumps. Bound
+        // the duration of uncertain readings even when each gap is short.
+        gapDebt = std::max(0.,gapDebt-.05*dt)+(gap?dt:0.);
+        if (gapDebt>.035) return reject(QStringLiteral("IMU 短缺口过密"));
         if (samples.size() >= 48000) return reject(QStringLiteral("分段缓存超限"));
         samples.push_back({a,w,dt});
         const QVector3D force = a-accelBias;
         const float spin = (w-gyroBias).length();
-        const float linear = (attitude.rotatedVector(force)-gravity()).length();
-        const bool calm = spin < .02f && std::abs(force.length()-g) < .15f && linear < .12f;
+        const auto vector = attitude.rotatedVector(force)-gravity();
+        const float linear = vector.length();
+        filtered += (vector-filtered)*float(dt/(.055+dt));
+        // Instantaneous gate scales with measured noise. A separate mean gate
+        // keeps sustained small accelerations visible even on a noisy board.
+        const double limit=std::clamp(4.2*noiseA,.12,.38);
+        const bool calm = spin < std::clamp(5*noiseW,.02,.05) &&
+            std::abs(force.length()-g) < std::max(.15,limit) && linear < limit &&
+            filtered.length()<std::clamp(.65*noiseA,.045,.085);
         if (!pending) {
             preTime += dt;
             while (preTime-samples.front().dt >= .5) {
@@ -98,6 +111,8 @@ private:
     std::deque<Sample> samples;
     QVector3D accelBias, gyroBias;
     QQuaternion start;
+    QVector3D filtered;
+    double gapDebt=0;
     double preTime=0, quiet=0, excitation=0, impulse=0;
     size_t quietCount=0;
     bool moving=false, checked=false;
@@ -137,7 +152,8 @@ private:
             scatterA += s.dt*QVector3D::dotProduct(da,s.a-endA);
             scatterW += s.dt*QVector3D::dotProduct(dw,s.w-endW);
         }
-        if (scatterA > weight*.08*.08 || scatterW > weight*.01*.01) {
+        if (std::sqrt(scatterA/weight)>std::clamp(1.6*noiseA,.08,.18) ||
+            std::sqrt(scatterW/weight)>std::clamp(1.6*noiseW,.01,.018)) {
             quiet = 0;
             quietCount = 0;
             checked = false;
@@ -189,13 +205,17 @@ private:
         }
         if (v.length() > .65f) return reject(QStringLiteral("终点残余速度过大"));
         // Integral of v(t) - (t/T)*v(T); exact for the linear drift model.
-        delta = p-QPointF(v.x(),v.y())*(.5*T);
-        ++count;
+        const QPointF displacement = p-QPointF(v.x(),v.y())*(.5*T);
+        const bool vibration = std::hypot(displacement.x(),displacement.y())<.005 && peak<.035;
+        if (!vibration) {
+            delta = displacement;
+            ++count;
+        }
         attitude = endPose;
         gyroBias = endW;
         accelBias = endBa;
         clearSegment();
-        status = QStringLiteral("已静止，位移已更新");
-        return true;
+        status = vibration ? QStringLiteral("已静止，忽略微振动") : QStringLiteral("已静止，位移已更新");
+        return !vibration;
     }
 };

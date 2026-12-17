@@ -67,6 +67,10 @@ bool finiteState(const State& s) {
 }
 void predict(State& s, const RobotNavigation::Step& u, bool restConfirmed) {
     const double dt = u.dt;
+    if(u.parked) {
+        s.velocity={};
+        return;
+    }
     const auto half = rotation((u.omega-s.bg)*float(dt*.5));
     const auto mid = (s.attitude*half).normalized();
     const auto f = mid.rotatedVector(u.force-s.ba);
@@ -264,6 +268,13 @@ void RobotNavigation::sample(const QJsonObject& d, qint64 now) {
     quiet=still && !gap && !accelerating && linear.length()<.10f ? quiet+dt : 0;
     meanA+=.1f*(a-meanA);
     Step input{a,w,dt,quiet>.6,alignedUs/1000,gap,initialRest,lastMotion,gap || !still};
+    const bool wasPending=segment.pending;
+    const bool settled=segment.feed(a,w,dt,gap);
+    input.parked=rate>=20 && !segment.failed && !segment.pending;
+    if(input.parked && wasPending) {
+        inertial.attitude=segment.attitude;
+        motionMean={};
+    }
     if(lastMotion==input.ms) stationaryUntil=0;
     predict(state,input,input.ms<=stationaryUntil || (initialRest && !movingFix));
     predict(inertial,input,initialRest); // The comparison trajectory never sees UWB evidence.
@@ -274,7 +285,7 @@ void RobotNavigation::sample(const QJsonObject& d, qint64 now) {
     drain(now);
     if(stage!=Running) return;
     // Run on the same device intervals, never on UWB replay or GUI ticks.
-    if(segment.feed(a,w,dt,gap)) {
+    if(settled) {
         segmentImu+=segment.delta;
         if(segmented) {
             reliable+=segment.delta;
@@ -306,7 +317,8 @@ void RobotNavigation::start(QPointF origin, double yaw, qint64 now) {
     state.P[8][8]=.03;
     inertial=state;
     segmentImu=origin;
-    segment.reset(state.attitude,state.ba,state.bg);
+    segment.reset(state.attitude,state.ba,state.bg,
+                  std::sqrt(varianceA/count),std::sqrt(varianceW/count));
     started=lastGood=now; stage=Running; source=Estimate;
     alignedUs=now*1000;
     stationaryUntil=now+1000; // The starting pose was explicitly confirmed at rest.
