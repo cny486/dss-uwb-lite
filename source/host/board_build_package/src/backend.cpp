@@ -38,6 +38,13 @@ namespace {
 // send() calls cannot interleave two device commands on the TCP byte stream.
 std::array<std::mutex, 256> g_socket_send_mutexes;
 
+// Serialize a given IP's registration, startup, and exit, without holding
+// map_mtx_ across event delivery or acquiring tasks_mtx_ underneath it.
+std::mutex& sensor_lifecycle_mutex(const std::string& ip) {
+  static std::array<std::mutex, 256> locks;
+  return locks[std::hash<std::string>{}(ip) % locks.size()];
+}
+
 // STS3 request identifiers are echoed by the device in the 168-byte reply.
 // Keep them non-zero and monotonic across the backend process.  The protocol
 // scope is one TCP connection; using a process-wide generator still prevents
@@ -2194,7 +2201,7 @@ void SplitBackendServer::schedule_uuid_task(const std::string& ip, bool already_
   if (desiredDue < it->second.due) it->second.due = desiredDue;
   if (already_sent && it->second.attempts < 1) it->second.attempts = 1;
 }
-void SplitBackendServer::schedule_ntp_task(const std::string& ip, int initial_delay_ms){
+void SplitBackendServer::schedule_ntp_task(const std::string& ip, int initial_delay_ms, uint64_t session_id){
   // Hold the SD lock while inserting the task.  prearm_sd_upload_sessions()
   // takes the same lock before cancelling NTP, so the two operations cannot
   // cross and leave a newly scheduled task behind.
@@ -2205,6 +2212,7 @@ void SplitBackendServer::schedule_ntp_task(const std::string& ip, int initial_de
   const auto desiredDue = clock::now() + std::chrono::milliseconds(initial_delay_ms);
   {
     std::lock_guard<std::mutex> lk(tasks_mtx_);
+    if (session_id && current_sensor_session(ip) != session_id) return;
     auto it = ntp_tasks_.find(ip);
     if (it == ntp_tasks_.end()) {
       Pending p; p.attempts = 0; p.due = desiredDue; ntp_tasks_[ip]=p;
@@ -2214,10 +2222,13 @@ void SplitBackendServer::schedule_ntp_task(const std::string& ip, int initial_de
   }
   {
     std::lock_guard<std::mutex> lk(map_mtx_);
-    sensors_meta_[ip].setNtpRequested(true);
+    if (!session_id || current_sensor_session(ip) == session_id) sensors_meta_[ip].setNtpRequested(true);
   }
 }
-void SplitBackendServer::clear_uuid_task(const std::string& ip){ std::lock_guard<std::mutex> lk(tasks_mtx_); uuid_tasks_.erase(ip); }
+void SplitBackendServer::clear_uuid_task(const std::string& ip, uint64_t session_id){
+  std::lock_guard<std::mutex> lk(tasks_mtx_);
+  if (!session_id || current_sensor_session(ip) == session_id) uuid_tasks_.erase(ip);
+}
 void SplitBackendServer::clear_ntp_task(const std::string& ip){
   {
     std::lock_guard<std::mutex> lk(tasks_mtx_);
@@ -2420,6 +2431,8 @@ void SplitBackendServer::sensors_listener_loop(){
     // 若已有同一 IP 的连接尚未断开，新连接视为“重启（TCP重连）”场景，进行一次性告警（带冷却）
     bool preemptRebootAlert = false;
     SOCKET replaced = INVALID_SOCKET;
+    uint64_t sessionId = 0;
+    std::unique_lock<std::mutex> lifecycle(sensor_lifecycle_mutex(ip));
     {
       std::lock_guard<std::mutex> lk(map_mtx_);
       auto nowSteady = std::chrono::steady_clock::now();
@@ -2433,13 +2446,24 @@ void SplitBackendServer::sensors_listener_loop(){
         reboot_tcp_cooldown_until_[ip] = nowSteady;
       }
       // 记录/覆盖当前连接，并初始化元信息
+      sessionId = begin_sensor_session(ip);
       sensors_conns_[ip]=c;
+      {
+        std::lock_guard<std::mutex> otaLock(ota_mtx_);
+        ota_sessions_.erase(ip);
+      }
       auto &meta = sensors_meta_[ip];
       meta.setIp(ip);
       meta.markConnectedNow();
       meta.clearUuid();
     }
     if (replaced != INVALID_SOCKET && replaced != c) shutdown_socket_quietly(replaced);
+    {
+      std::lock_guard<std::mutex> tasks(tasks_mtx_);
+      uuid_tasks_.erase(ip);
+      ntp_tasks_.erase(ip);
+    }
+    lifecycle.unlock();
     if (preemptRebootAlert){
       try{
         simple_json::Value ev = simple_json::object();
@@ -2462,8 +2486,8 @@ void SplitBackendServer::sensors_listener_loop(){
       continue;
     }
     try {
-      std::thread([this,c,ip](){
-        try { this->handle_sensors_client(c, ip); }
+      std::thread([this,c,ip,sessionId](){
+        try { this->handle_sensors_client(c, ip, sessionId); }
         catch(const std::exception& e){ sb::Logger::exception(std::string("[sensors] handler exception for ")+ip, e); }
         catch(...){ sb::Logger::error(std::string("[sensors] handler unknown exception for ")+ip); }
         active_sensor_handlers_.fetch_sub(1, std::memory_order_acq_rel);
@@ -2472,6 +2496,11 @@ void SplitBackendServer::sensors_listener_loop(){
     } catch (...) {
       active_sensor_handlers_.fetch_sub(1, std::memory_order_acq_rel);
       unregister_client_handler(c);
+      {
+        std::lock_guard<std::mutex> lk(map_mtx_);
+        auto it = sensors_conns_.find(ip);
+        if (it != sensors_conns_.end() && it->second == c) sensors_conns_.erase(it);
+      }
       close_socket_quietly(c);
       sb::Logger::error("[sensors] failed to create handler thread");
     }
@@ -2572,7 +2601,13 @@ void SplitBackendServer::handle_control_client(SOCKET s){
             if (p.contains("target_identity") && p["target_identity"].is_string())
               target.targetIdentity = p["target_identity"].as_string();
             if (!p.contains("ip") || !p["ip"].is_string() || !ota_target_locked(p["ip"].as_string(), target)) reject=true;
-          } else if(!scope_id_.empty() && action!="send_raw" && action!="send_sensor_at_command" && action!="set_uwb_calibration_mode" && action!="uwb_calibration_update" && action!="set_options" && action!="set_uwb_range_logging")reject=true;
+          } else if(!scope_id_.empty() && action!="send_raw" && action!="send_sensor_at_command" && action!="set_uwb_calibration_mode" && action!="uwb_calibration_update" && action!="set_options" && action!="set_uwb_range_logging" && action!="log_tunnel_decision")reject=true;
+          if(action=="log_tunnel_decision"){
+            const auto& p=req["params"];
+            if(!p.contains("project_id") || !p["project_id"].is_string() || p["project_id"].as_string()!=scope_id_)reject=true;
+            if(!scope_id_.empty() && p.contains("target") &&
+               (!p["target"].is_string() || !scope_members_.count(p["target"].as_string())))reject=true;
+          }
           if(!scope_id_.empty() && action=="uwb_calibration_update"){
             const auto& params=req["params"];
             if(!params.contains("uuid6") || !params.contains("source_uuid6") || !scope_member_locked({},std::strtoul(params["uuid6"].as_string().c_str(),nullptr,16)) || !scope_member_locked({},std::strtoul(params["source_uuid6"].as_string().c_str(),nullptr,16)))reject=true;
@@ -2580,7 +2615,22 @@ void SplitBackendServer::handle_control_client(SOCKET s){
         }
       }
       if(reject){auto r=simple_json::object();r["kind"]="response";r["id"]=id;r["status"]="error";r["error"]=simple_json::object();r["error"]["message"]="project scope denied";std::lock_guard<std::mutex> lk(ctrl_mtx_);send_json(s,r);continue;}
-      if (action=="delivery_ack") {
+      if (action=="log_tunnel_decision") {
+        static const std::set<std::string> events{"network_start","network_result","network_cancelled","network_applied","section_changed","section_rejected","side_review",
+            "wall_constraint","section_candidate","section_no_fix","anchor_confirmed","anchor_cancelled","position_expired","position_online"};
+        const auto& p=req["params"];
+        const auto line=simple_json::dump(p);
+        const bool valid=p.contains("event") && p["event"].is_string() && events.count(p["event"].as_string()) &&
+            p.contains("time") && p["time"].is_string() && p.contains("section") && p["section"].is_string() &&
+            line.size()<=65536;
+        if(valid) sb::Logger::info("[TUNNEL_POSITION] "+line, true);
+        auto response=simple_json::object();
+        response["kind"]="response"; response["id"]=id; response["status"]=valid?"ok":"error";
+        if(!valid) response["error"]["message"]="invalid tunnel decision record";
+        std::lock_guard<std::mutex> lk(ctrl_mtx_);
+        send_json(s,response);
+      }
+      else if (action=="delivery_ack") {
         const auto& params = req["params"];
         const std::string deliveryId = params.contains("delivery_id") && params["delivery_id"].is_string()
           ? params["delivery_id"].as_string() : std::string();
@@ -2670,7 +2720,7 @@ void SplitBackendServer::mark_slpc_disconnected(const std::string& ip, uint64_t 
   }
 }
 
-void SplitBackendServer::handle_sensors_client(SOCKET s, const std::string& ip){
+void SplitBackendServer::handle_sensors_client(SOCKET s, const std::string& ip, uint64_t sessionId){
   // Enable only the operating-system TCP liveness mechanism.  Do not restore
   // the application's HRT/ALE heartbeat packet or receive-side heartbeat
   // timeout logic.
@@ -2687,7 +2737,11 @@ void SplitBackendServer::handle_sensors_client(SOCKET s, const std::string& ip){
   ::setsockopt(s, SOL_SOCKET, SO_RCVBUF,
                reinterpret_cast<const char*>(&receiveBufferBytes),
                static_cast<int>(sizeof(receiveBufferBytes)));
-  const uint64_t sessionId = begin_sensor_session(ip);
+  std::unique_lock<std::mutex> lifecycle(sensor_lifecycle_mutex(ip));
+  if (current_sensor_session(ip) != sessionId) {
+    close_socket_quietly(s);
+    return;
+  }
   abort_sd_upload_on_reconnect(ip, sessionId);
   // No receive timeout is installed: an idle device remains connected until
   // the socket itself reports a real close/error.  Business sends still have
@@ -2784,6 +2838,7 @@ void SplitBackendServer::handle_sensors_client(SOCKET s, const std::string& ip){
     schedule_ntp_task(ip, ntp_initial_delay_ms_.load());
     sb::Logger::info(std::string("[sensors] ntp task scheduled for ") + ip);
   }
+  lifecycle.unlock();
   // DAT2 frames routinely arrive in tens-of-kilobyte bursts.  Reading only
   // 2 KiB per syscall created excessive allocations and parser queue nodes.
   std::vector<uint8_t> buf(64u * 1024u);
@@ -2881,12 +2936,18 @@ void SplitBackendServer::handle_sensors_client(SOCKET s, const std::string& ip){
       break;
     }
   }
+  lifecycle.lock();
   const bool sdUploadActiveAtDisconnect = is_sd_upload_active(ip);
+  bool ownsConnection = false;
   size_t cnt_after = 0;
   {
     std::lock_guard<std::mutex> lk(map_mtx_);
     auto it = sensors_conns_.find(ip);
-    if (it!=sensors_conns_.end() && it->second==s) sensors_conns_.erase(it);
+    ownsConnection = it != sensors_conns_.end() && it->second == s && current_sensor_session(ip) == sessionId;
+    if (ownsConnection) {
+      sensors_conns_.erase(it);
+      last_tcp_disconnect_at_[ip] = std::chrono::system_clock::now();
+    }
     cnt_after = sensors_conns_.size();
   }
   // A SLPC request that loses its TCP connection before the device reply is
@@ -2896,7 +2957,7 @@ void SplitBackendServer::handle_sensors_client(SOCKET s, const std::string& ip){
   // Notify the UI immediately after the socket leaves the active connection
   // map.  SD stream cleanup and durable diagnostics may perform disk I/O and
   // must not delay the visible disconnected state.
-  try {
+  if (ownsConnection) try {
     simple_json::Value evt = simple_json::object();
     evt["kind"] = "event";
     evt["event"] = "sensors_count_changed";
@@ -2937,15 +2998,16 @@ void SplitBackendServer::handle_sensors_client(SOCKET s, const std::string& ip){
       if (itBuf->second.empty()) sensors_rxbufs_.erase(itBuf);
     }
   }
-  // Only the current connection may clear its OTA session.  An old handler
-  // can finish after a replacement connection has already started; it must
-  // not delete the replacement connection's active OTA session.
-  if (current_sensor_session(ip) == sessionId) {
-    std::lock_guard<std::mutex> lk(ota_mtx_);
-    auto itOta = ota_sessions_.find(ip);
-    if (itOta != ota_sessions_.end()) ota_sessions_.erase(itOta);
+  if (!ownsConnection) {
+    close_socket_quietly(s);
+    return;
   }
-  if (current_sensor_session(ip) == sessionId) {
+  {
+    std::lock_guard<std::mutex> lk(ota_mtx_);
+    auto it = ota_sessions_.find(ip);
+    if (it != ota_sessions_.end() && it->second.connectionId == sessionId) ota_sessions_.erase(it);
+  }
+  {
     const auto sdIoMutex = sd_io_mutex_for(ip);
     std::unique_lock<std::mutex> sdIoLock(*sdIoMutex);
     std::ofstream* oldStream = nullptr;
@@ -2976,11 +3038,6 @@ void SplitBackendServer::handle_sensors_client(SOCKET s, const std::string& ip){
     std::lock_guard<std::mutex> lk(tasks_mtx_);
     uuid_tasks_.erase(ip); ntp_tasks_.erase(ip);
   }
-  // 记录断开时间，用于下次连接时的“重启”判定
-  {
-    std::lock_guard<std::mutex> lk(map_mtx_);
-    last_tcp_disconnect_at_[ip] = std::chrono::system_clock::now();
-  }
   // Publish the UUID-addressable offline event after the immediate TCP state
   // notification so cloud_gateway and WebServer can also mark this sensor
   // offline without delaying the local UI.
@@ -3001,6 +3058,7 @@ void SplitBackendServer::handle_sensors_client(SOCKET s, const std::string& ip){
       offline["event"] = "sensor_offline";
       offline["data"] = simple_json::object();
       offline["data"]["ip"] = ip;
+      tag_sensor_session(offline["data"], sessionId);
       offline["data"]["uuid_full"] = uuidFull;
       offline["data"]["uuid_suffix"] = uuidSuffix;
       const std::string uuidDisplay = uuidproto::decode_display_text(uuidFull);
@@ -5867,7 +5925,8 @@ void SplitBackendServer::act_set_options(const std::string& id, const simple_jso
 // ---- OTA UI actions ----
 // Caller holds map_mtx_; recheck on every send, including watchdog retries.
 bool SplitBackendServer::ota_target_locked(const std::string& ip, const OtaSession& session) {
-  if (scope_id_.empty()) return session.targetIdentity.empty();
+  if (session.connectionId && current_sensor_session(ip) != session.connectionId) return false;
+  if (scope_id_.empty()) return session.targetIdentity.empty() && session.projectEpoch.empty();
   if (session.projectEpoch != scope_epoch_ || session.targetIdentity.empty() || ip.empty()) return false;
   const auto meta = sensors_meta_.find(ip);
   if (meta == sensors_meta_.end() || !meta->second.hasUuid() ||
@@ -5882,13 +5941,14 @@ void SplitBackendServer::act_ota_start(const std::string& id, const simple_json:
     const std::string requestedIp = params["ip"].as_string();
     std::string uuidSuffix;
     bool remapped = false;
-    const std::string ip = resolve_sensor_target_ip(requestedIp, &uuidSuffix, &remapped);
+    OtaSession s;
+    const std::string ip = resolve_sensor_target_ip(requestedIp, &uuidSuffix, &remapped, &s.connectionId);
     const std::string b64 = params["firmware_b64"].as_string();
     const size_t chunk = (size_t)std::stoul(params["packet_size"].as_string());
     int slot = 1; try { slot = std::stoi(params["slot"].as_string()); } catch(...){}
     if (slot < 1 || slot > 5) slot = 1;
-    OtaSession s;
-    s.bin = base64::decode(b64);
+    s.bin = std::make_shared<const std::vector<uint8_t>>(base64::decode(b64));
+    if (s.bin->empty()) throw std::invalid_argument("empty firmware");
     s.chunk = chunk>16? chunk : (5*1024);
     s.sd_slot = (uint8_t)slot;
     s.step1_code_base = 0x01;
@@ -5897,7 +5957,7 @@ void SplitBackendServer::act_ota_start(const std::string& id, const simple_json:
     }
     const size_t overhead = 4 + 4 + 3; // OTA\0 + idx + EOO
     const size_t dataCap = s.chunk > overhead ? (s.chunk - overhead) : 1;
-    s.totalPackets = (uint32_t)((s.bin.size() + dataCap - 1) / dataCap);
+    s.totalPackets = 1 + static_cast<uint32_t>((s.bin->size() - 1) / dataCap);
     {
       std::lock_guard<std::mutex> guard(map_mtx_);
       if (!scope_id_.empty()) {
@@ -5907,15 +5967,7 @@ void SplitBackendServer::act_ota_start(const std::string& id, const simple_json:
         if (!ota_target_locked(ip, s)) throw std::invalid_argument("OTA identity changed");
       }
     }
-    {
-      std::lock_guard<std::mutex> lk(ota_mtx_);
-      ota_sessions_[ip] = s;
-    }
-    const bool step1Sent = ota_send_step1(ip, s);
-    if (!step1Sent) {
-      std::lock_guard<std::mutex> lk(ota_mtx_);
-      ota_sessions_.erase(ip);
-    }
+    const bool step1Sent = ota_send_step1(ip, s, true);
     // respond ok
     simple_json::Value resp = simple_json::object();
     resp["kind"]="response"; resp["id"]=id; resp["status"]=step1Sent ? "ok" : "error";
@@ -5939,6 +5991,12 @@ void SplitBackendServer::act_ota_start_broadcast(const std::string& id, const si
     int retry_attempts = 2; int retry_delay_ms = 15;
     if (params.contains("retry_attempts")) { try{ retry_attempts = std::stoi(params["retry_attempts"].as_string()); }catch(...){ } }
     if (params.contains("retry_delay_ms")) { try{ retry_delay_ms = std::stoi(params["retry_delay_ms"].as_string()); }catch(...){ } }
+    OtaSession upload;
+    upload.bin = std::make_shared<const std::vector<uint8_t>>(base64::decode(b64));
+    if (upload.bin->empty()) throw std::invalid_argument("empty firmware");
+    upload.chunk = chunk > 16 ? chunk : 5*1024;
+    upload.sd_slot = static_cast<uint8_t>(slot);
+    upload.totalPackets = 1 + static_cast<uint32_t>((upload.bin->size() - 1) / (upload.chunk - 11));
     // collect targets: either explicit list or all online sensors
     std::vector<std::string> ips;
     if (params.contains("targets")){
@@ -5955,44 +6013,7 @@ void SplitBackendServer::act_ota_start_broadcast(const std::string& id, const si
       std::lock_guard<std::mutex> lk(map_mtx_);
       for (auto &kv : sensors_conns_) ips.push_back(kv.first);
     }
-    // perform ota_start for each present target
-    simple_json::Value results = simple_json::array();
-    for (const auto &ip : ips){
-      bool present = false; { std::lock_guard<std::mutex> lk(map_mtx_); present = (sensors_conns_.find(ip) != sensors_conns_.end()); }
-      bool ok = false; double packetsD = 0.0;
-      if (present){
-        try{
-          OtaSession s; s.bin = base64::decode(b64); s.chunk = chunk>16? chunk : (5*1024);
-          s.sd_slot = (uint8_t)slot; s.step1_code_base = 0x01;
-          const size_t overhead = 4 + 4 + 3; const size_t dataCap = s.chunk > overhead ? (s.chunk - overhead) : 1;
-          s.totalPackets = (uint32_t)((s.bin.size() + dataCap - 1) / dataCap);
-          { std::lock_guard<std::mutex> lk(ota_mtx_); ota_sessions_[ip] = s; }
-          packetsD = (double)s.totalPackets;
-          ok = ota_send_step1(ip, s);
-        }catch(...){ ok=false; }
-      }
-      simple_json::Value e = simple_json::object(); e["ip"] = ip; e["success"] = ok; e["packets"] = packetsD; results.as_array().push_back(e);
-    }
-    // retries: for failed ones, attempt resend Step1
-    for (int att=0; att<retry_attempts; ++att){
-      std::vector<std::string> failedIps;
-      try{ for (const auto &e : results.as_array()){ bool ok=false; try{ ok = e.as_object().at("success").as_bool(); }catch(...){ } if (!ok){ try{ failedIps.push_back(e.as_object().at("ip").as_string()); }catch(...){ } } } }catch(...){ }
-      if (failedIps.empty()) break;
-      std::this_thread::sleep_for(std::chrono::milliseconds(retry_delay_ms));
-      for (const auto &ip : failedIps){
-        bool present = false; { std::lock_guard<std::mutex> lk(map_mtx_); present = (sensors_conns_.find(ip) != sensors_conns_.end()); }
-        if (!present) continue;
-        try{
-          OtaSession s; { std::lock_guard<std::mutex> lk(ota_mtx_); s = ota_sessions_[ip]; }
-          // 如果之前未写入会话（异常），则重建
-          if (s.bin.empty()) { s.bin = base64::decode(b64); s.chunk = chunk>16? chunk : (5*1024); const size_t overhead = 4 + 4 + 3; const size_t dataCap = s.chunk > overhead ? (s.chunk - overhead) : 1; s.totalPackets = (uint32_t)((s.bin.size() + dataCap - 1) / dataCap); s.sd_slot = (uint8_t)slot; s.step1_code_base = 0x01; { std::lock_guard<std::mutex> lk2(ota_mtx_); ota_sessions_[ip] = s; } }
-          const bool resent = ota_send_step1(ip, s);
-          if (resent) {
-            for (auto &e : results.as_array()){ try{ if (e.as_object().at("ip").as_string() == ip) { e.as_object()["success"] = true; e.as_object()["packets"] = (double)s.totalPackets; } }catch(...){ } }
-          }
-        }catch(...){ /* keep failure */ }
-      }
-    }
+    auto results = ota_broadcast(ips, upload, retry_attempts, retry_delay_ms);
     // summary counts
     int total=0, success=0, failed=0; try{ for (const auto &e : results.as_array()){ ++total; bool ok=false; try{ ok = e.as_object().at("success").as_bool(); }catch(...){ } if (ok) ++success; else ++failed; } }catch(...){ }
     simple_json::Value resp = simple_json::object(); resp["kind"]="response"; resp["id"]=id; resp["status"]="ok";
@@ -6006,10 +6027,12 @@ void SplitBackendServer::act_ota_sd_flash(const std::string& id, const simple_js
     const std::string requestedIp = params["ip"].as_string();
     std::string uuidSuffix;
     bool remapped = false;
-    const std::string ip = resolve_sensor_target_ip(requestedIp, &uuidSuffix, &remapped);
+    OtaSession s;
+    const std::string ip = resolve_sensor_target_ip(requestedIp, &uuidSuffix, &remapped, &s.connectionId);
     int slot = 1; try { slot = std::stoi(params["slot"].as_string()); } catch(...){}
     if (slot < 1 || slot > 5) slot = 1;
-    OtaSession s; s.bin.clear(); s.totalPackets=0; s.chunk=4096; s.sd_slot=(uint8_t)slot; s.step1_code_base=0x06; s.finalSent=false;
+    s.sd_slot = static_cast<uint8_t>(slot);
+    s.step1_code_base = 0x06;
     {
       std::lock_guard<std::mutex> guard(map_mtx_);
       if (!scope_id_.empty()) {
@@ -6019,15 +6042,7 @@ void SplitBackendServer::act_ota_sd_flash(const std::string& id, const simple_js
         if (!ota_target_locked(ip, s)) throw std::invalid_argument("OTA identity changed");
       }
     }
-    {
-      std::lock_guard<std::mutex> lk(ota_mtx_);
-      ota_sessions_[ip] = s;
-    }
-    const bool sent = ota_send_step1(ip, s);
-    if (!sent) {
-      std::lock_guard<std::mutex> lk(ota_mtx_);
-      ota_sessions_.erase(ip);
-    }
+    const bool sent = ota_send_step1(ip, s, true);
     simple_json::Value resp = simple_json::object(); resp["kind"]="response"; resp["id"]=id; resp["status"]=sent ? "ok" : "error";
     if (!sent) { resp["error"] = simple_json::object(); resp["error"]["code"] = "ota_step1_send_failed"; }
     simple_json::Value r = simple_json::object(); r["ip"]=ip; r["requested_ip"]=requestedIp; r["remapped"]=remapped; if (!uuidSuffix.empty()) r["uuid_suffix"]=uuidSuffix; resp["result"]=r;
@@ -6061,37 +6076,10 @@ void SplitBackendServer::act_ota_sd_flash_broadcast(const std::string& id, const
     } else {
       std::lock_guard<std::mutex> lk(map_mtx_); for (auto &kv : sensors_conns_) ips.push_back(kv.first);
     }
-    simple_json::Value results = simple_json::array();
-    for (const auto &ip : ips){
-      bool present = false; { std::lock_guard<std::mutex> lk(map_mtx_); present = (sensors_conns_.find(ip) != sensors_conns_.end()); }
-      bool ok=false;
-      if (present){
-        try{
-          OtaSession s; s.bin.clear(); s.totalPackets=0; s.chunk=4096; s.sd_slot=(uint8_t)slot; s.step1_code_base=0x06; s.finalSent=false;
-          { std::lock_guard<std::mutex> lk(ota_mtx_); ota_sessions_[ip] = s; }
-          ok = ota_send_step1(ip, s);
-        }catch(...){ ok=false; }
-      }
-      simple_json::Value e = simple_json::object(); e["ip"] = ip; e["success"] = ok; results.as_array().push_back(e);
-    }
-    // retries: attempt resend Step1 for failed ones
-    for (int att=0; att<retry_attempts; ++att){
-      std::vector<std::string> failedIps; try{ for (const auto &e : results.as_array()){ bool ok=false; try{ ok = e.as_object().at("success").as_bool(); }catch(...){ } if (!ok){ try{ failedIps.push_back(e.as_object().at("ip").as_string()); }catch(...){ } } } }catch(...){ }
-      if (failedIps.empty()) break;
-      std::this_thread::sleep_for(std::chrono::milliseconds(retry_delay_ms));
-      for (const auto &ip : failedIps){
-        bool present = false; { std::lock_guard<std::mutex> lk(map_mtx_); present = (sensors_conns_.find(ip) != sensors_conns_.end()); }
-        if (!present) continue;
-        try{
-          OtaSession s; { std::lock_guard<std::mutex> lk(ota_mtx_); s = ota_sessions_[ip]; }
-          if (s.step1_code_base != 0x06) { s.step1_code_base = 0x06; s.sd_slot=(uint8_t)slot; { std::lock_guard<std::mutex> lk2(ota_mtx_); ota_sessions_[ip] = s; } }
-          const bool resent = ota_send_step1(ip, s);
-          if (resent) {
-            for (auto &e : results.as_array()){ try{ if (e.as_object().at("ip").as_string() == ip) { e.as_object()["success"] = true; } }catch(...){ } }
-          }
-        }catch(...){ }
-      }
-    }
+    OtaSession flash;
+    flash.sd_slot = static_cast<uint8_t>(slot);
+    flash.step1_code_base = 0x06;
+    auto results = ota_broadcast(ips, flash, retry_attempts, retry_delay_ms);
     int total=0, success=0, failed=0; try{ for (const auto &e : results.as_array()){ ++total; bool ok=false; try{ ok = e.as_object().at("success").as_bool(); }catch(...){ } if (ok) ++success; else ++failed; } }catch(...){ }
     simple_json::Value resp = simple_json::object(); resp["kind"]="response"; resp["id"]=id; resp["status"]="ok";
     simple_json::Value r = simple_json::object(); r["results"] = results; r["count_total"] = (double)total; r["count_success"] = (double)success; r["count_failed"] = (double)failed; resp["result"] = r;
@@ -6156,6 +6144,7 @@ void SplitBackendServer::send_initial_snapshot(SOCKET s){
       }
       simple_json::Value evt = simple_json::object(); evt["kind"]="event"; evt["event"]="sensors_count_changed"; evt["data"]=simple_json::object();
       evt["data"]["ip"] = ip; evt["data"]["uuid"] = label; evt["data"]["state"]="connected"; evt["data"]["count"]=(int)cnt;
+      tag_sensor_session(evt["data"], current_sensor_session(ip));
       snapshot.push_back(std::move(evt));
     }
     for (auto &kv : sensors_meta_){
@@ -6164,6 +6153,7 @@ void SplitBackendServer::send_initial_snapshot(SOCKET s){
       ev2["data"]["ip"] = ip; ev2["data"]["uuid_full"] = m.uuidFull(); ev2["data"]["uuid_suffix"] = m.uuidSuffix(6);
       const std::string uuidDisplay = uuid_display_text_from_full_hex(m.uuidFull());
       if (!uuidDisplay.empty()) ev2["data"]["uuid_display"] = uuidDisplay;
+      tag_sensor_session(ev2["data"], current_sensor_session(ip));
       snapshot.push_back(std::move(ev2));
     }
   }
@@ -6295,7 +6285,8 @@ std::string SplitBackendServer::device_label(const std::string& ip){
 
 std::string SplitBackendServer::resolve_sensor_target_ip(const std::string& token,
                                                          std::string* matched_uuid_suffix,
-                                                         bool* remapped){
+                                                         bool* remapped, uint64_t* session_id){
+  if (session_id) *session_id = 0;
   if (matched_uuid_suffix) matched_uuid_suffix->clear();
   if (remapped) *remapped = false;
   if (token.empty()) return token;
@@ -6304,6 +6295,7 @@ std::string SplitBackendServer::resolve_sensor_target_ip(const std::string& toke
 
   auto itConn = sensors_conns_.find(token);
   if (itConn != sensors_conns_.end()) {
+    if (session_id) *session_id = current_sensor_session(token);
     auto itMeta = sensors_meta_.find(token);
     if (matched_uuid_suffix && itMeta != sensors_meta_.end() && itMeta->second.hasUuid()) {
       *matched_uuid_suffix = itMeta->second.uuidSuffix(6);
@@ -6338,6 +6330,7 @@ std::string SplitBackendServer::resolve_sensor_target_ip(const std::string& toke
       *matched_uuid_suffix = candidateSuffix;
     }
     if (remapped && ip != token) *remapped = true;
+    if (session_id) *session_id = current_sensor_session(ip);
     return ip;
   };
 
@@ -6522,11 +6515,12 @@ simple_json::Value SplitBackendServer::describe_sensor_target(const std::string&
   return info;
 }
 
-void SplitBackendServer::record_sensor_uuid(const std::string& ip, const std::string& uuid_full_hex){
+bool SplitBackendServer::record_sensor_uuid(const std::string& ip, const std::string& uuid_full_hex, uint64_t session_id){
   std::string oldIp;
   std::string suffix6;
   {
     std::lock_guard<std::mutex> lk(map_mtx_);
+    if (current_sensor_session(ip) != session_id || !sensors_conns_.count(ip)) return false;
     const std::string normalizedFull = normalize_uuid_hex(uuid_full_hex);
     auto itKnown = uuid_to_sensor_ip_.find(normalizedFull);
     if (itKnown != uuid_to_sensor_ip_.end() && itKnown->second != ip) oldIp = itKnown->second;
@@ -6553,6 +6547,7 @@ void SplitBackendServer::record_sensor_uuid(const std::string& ip, const std::st
       push_event(ev);
     } catch(...){ }
   }
+  return true;
 }
 
 void SplitBackendServer::act_udp_brod(const std::string& id){

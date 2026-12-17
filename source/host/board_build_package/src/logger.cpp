@@ -88,21 +88,21 @@ std::string Logger::today_date(){
   return oss.str();
 }
 
-void Logger::write_line(const char* level, const std::string& msg){
+void Logger::write_line(const char* level, const std::string& msg, bool flushFile){
   std::lock_guard<std::mutex> lk(g_log_mtx);
   reopen_log_file_if_needed_locked(today_date());
   if (!g_log_stream.is_open()) return;
   g_log_stream << Logger::now_datetime() << " [" << level << "] " << msg << "\n";
   const auto now = std::chrono::steady_clock::now();
   const bool urgent = std::string(level) != "INFO";
-  if (urgent || now - g_last_file_flush >= std::chrono::seconds(1)) {
+  if (flushFile || urgent || now - g_last_file_flush >= std::chrono::seconds(1)) {
     g_log_stream.flush();
     g_last_file_flush = now;
   }
 }
 
-void Logger::info(const std::string& msg){
-  write_line("INFO", msg);
+void Logger::info(const std::string& msg, bool flushFile){
+  write_line("INFO", msg, flushFile);
   std::lock_guard<std::mutex> lk(g_log_mtx);
   if (g_console_level > ConsoleLevel::Info) return;
   std::cout << Logger::now_datetime() << " [INFO] " << msg << "\n";

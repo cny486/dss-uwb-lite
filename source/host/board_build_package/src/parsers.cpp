@@ -599,7 +599,7 @@ bool SplitBackendServer::try_handle_bat(const std::string& ip, const uint8_t* da
   return false;
 }
 
-bool SplitBackendServer::try_handle_sts3_status_frame(const std::string& ip,
+bool SplitBackendServer::try_handle_sts3_status_frame(const std::string& ip, uint64_t session_id,
                                                       const std::vector<uint8_t>& frame) {
   if ((frame.size() != 168u && frame.size() != 172u && frame.size() != 176u && frame.size() != 180u && frame.size() != 184u && frame.size() != 188u)
       || frame[0] != 'S' || frame[1] != 'T' || frame[2] != 'S' || frame[3] != '3'
@@ -730,6 +730,7 @@ bool SplitBackendServer::try_handle_sts3_status_frame(const std::string& ip,
   std::string previousUuidFull;
   {
     std::lock_guard<std::mutex> lk(map_mtx_);
+    if (current_sensor_session(ip) != session_id) return true;
     const auto it = sensors_meta_.find(ip);
     if (it != sensors_meta_.end()) {
       uuid6 = it->second.uuidSuffix(6);
@@ -738,7 +739,7 @@ bool SplitBackendServer::try_handle_sts3_status_frame(const std::string& ip,
   }
   if (has_group(0u)) {
     uuid6 = sensor_info_detail::extract_uuid_suffix6_from_full_hex(uuidHex);
-    try { record_sensor_uuid(ip, uuidHex); } catch (...) { sb::Logger::error("[STS3] UUID记录失败"); }
+    try { if (!record_sensor_uuid(ip, uuidHex, session_id)) return true; } catch (...) { sb::Logger::error("[STS3] UUID记录失败"); }
   }
   const std::string effectiveUuidFull = has_group(0u) ? uuidHex : previousUuidFull;
   const uint32_t phaseValue = stateWord & 0x0Fu;
@@ -760,6 +761,7 @@ bool SplitBackendServer::try_handle_sts3_status_frame(const std::string& ip,
 
   {
     std::lock_guard<std::mutex> lk(map_mtx_);
+    if (current_sensor_session(ip) != session_id) return true;
     SensorInfo::RuntimeStatus status;
     status.hasStatus = true;
     status.timeText = nowText;
@@ -816,6 +818,7 @@ bool SplitBackendServer::try_handle_sts3_status_frame(const std::string& ip,
   }
 
   simple_json::Value data = simple_json::object();
+  tag_sensor_session(data, session_id);
   data["ip"] = ip; data["time"] = nowText; data["protocol"] = "STS3"; data["frame_bytes"] = static_cast<double>(frame.size());
   data["request_id"] = static_cast<double>(requestId);
   data["valid_mask"] = static_cast<double>(validMask);
@@ -936,7 +939,7 @@ bool SplitBackendServer::try_handle_sts3_status_frame(const std::string& ip,
   return true;
 }
 
-bool SplitBackendServer::try_handle_sta_status_frame(const std::string& ip, const std::vector<uint8_t>& frame){
+bool SplitBackendServer::try_handle_sta_status_frame(const std::string& ip, uint64_t session_id, const std::vector<uint8_t>& frame){
   // STATUS_PACKET v1: STA\0 + 42-byte body + EST = 49 bytes.
   if (frame.size() == 49 &&
       frame[0] == 'S' && frame[1] == 'T' && frame[2] == 'A' && frame[3] == 0x00 &&
@@ -981,6 +984,7 @@ bool SplitBackendServer::try_handle_sta_status_frame(const std::string& ip, cons
     std::string uuidFull;
     {
       std::lock_guard<std::mutex> lk(map_mtx_);
+      if (current_sensor_session(ip) != session_id) return true;
       auto& meta = sensors_meta_[ip];
       uuid6 = meta.uuidSuffix(6);
       uuidFull = meta.uuidFull();
@@ -1026,6 +1030,7 @@ bool SplitBackendServer::try_handle_sta_status_frame(const std::string& ip, cons
     const double remainingHours = battery_runtime::estimate_remaining_hours(static_cast<double>(batteryMv) / 1000.0);
     publish_battery_alarm_if_needed(ip, batteryMv, batteryPercent);
     simple_json::Value data = simple_json::object();
+    tag_sensor_session(data, session_id);
     data["ip"] = ip; data["uuid_full"] = uuidFull; data["uuid_suffix"] = uuid6; data["time"] = nowText;
     data["protocol"] = "STATUS_PACKET_V1"; data["frame_bytes"] = 49;
     data["is_sampling"] = isSampling; data["is_ntp"] = isNtp; data["is_pps"] = isPps;
@@ -1116,6 +1121,7 @@ bool SplitBackendServer::try_handle_sta_status_frame(const std::string& ip, cons
     bool changed = false;
     {
       std::lock_guard<std::mutex> lk(map_mtx_);
+      if (current_sensor_session(ip) != session_id) return true;
       auto& meta = sensors_meta_[ip];
       uuid6 = meta.uuidSuffix(6);
       uuidFull = meta.uuidFull();
@@ -1146,6 +1152,7 @@ bool SplitBackendServer::try_handle_sta_status_frame(const std::string& ip, cons
     const std::string uuidDisplay = uuidproto::decode_display_text(uuidFull);
     publish_battery_alarm_if_needed(ip, batteryMv, batteryPercent);
     simple_json::Value data = simple_json::object();
+    tag_sensor_session(data, session_id);
     data["ip"] = ip; data["uuid_full"] = uuidFull; data["uuid_suffix"] = uuid6; data["time"] = std::string(timeBuf);
     if (!uuidDisplay.empty()) data["uuid_display"] = uuidDisplay;
     // 让上位机能明确区分“新状态字帧已被解析”与旧版 STA 状态回包。
@@ -1205,6 +1212,7 @@ bool SplitBackendServer::try_handle_sta_status_frame(const std::string& ip, cons
   std::string uuidFull;
   {
     std::lock_guard<std::mutex> lk(map_mtx_);
+    if (current_sensor_session(ip) != session_id) return true;
     auto it = sensors_meta_.find(ip);
     if (it != sensors_meta_.end() && it->second.hasUuid()) {
       uuid6 = it->second.uuidSuffix(6);
@@ -1242,6 +1250,7 @@ bool SplitBackendServer::try_handle_sta_status_frame(const std::string& ip, cons
 
   {
     std::lock_guard<std::mutex> lk(map_mtx_);
+    if (current_sensor_session(ip) != session_id) return true;
     SensorInfo::RuntimeStatus status;
     status.hasStatus = true;
     status.timeText = std::string(timeBuf);
@@ -1283,6 +1292,7 @@ bool SplitBackendServer::try_handle_sta_status_frame(const std::string& ip, cons
     ev["kind"] = "event";
     ev["event"] = "sensor_status";
     ev["data"] = simple_json::object();
+    tag_sensor_session(ev["data"], session_id);
     ev["data"]["ip"] = ip;
     ev["data"]["uuid_full"] = uuidFull;
     ev["data"]["uuid_suffix"] = uuid6;
@@ -1655,7 +1665,7 @@ bool SplitBackendServer::try_handle_cfg(const std::string& ip, const uint8_t* da
   return true;
 }
 
-bool SplitBackendServer::try_handle_version(const std::string& ip, const uint8_t* data, size_t len){
+bool SplitBackendServer::try_handle_version(const std::string& ip, uint64_t session_id, const uint8_t* data, size_t len){
   // Detect ASCII version frame: starts with "VER" and ends with "EOV"
   if (!data || len < 6) return false;
   const char* b = reinterpret_cast<const char*>(data);
@@ -1691,6 +1701,7 @@ bool SplitBackendServer::try_handle_version(const std::string& ip, const uint8_t
   ev["data"]["text"] = txt;
   ev["data"]["ip"] = ip;
   ev["data"]["firmware_version"] = version;
+  tag_sensor_session(ev["data"], session_id);
   push_event(ev);
   return true;
 }
@@ -1840,8 +1851,16 @@ bool SplitBackendServer::try_handle_sta_uwb(const std::string& ip, const uint8_t
     {
       std::lock_guard<std::mutex> lk(map_mtx_);epoch=scope_epoch_;
       if(!scope_id_.empty()){
+        if (!scope_member_locked(ip,self_addr) || !scope_member_locked({},target_addr)) return true;
+        // POLL is registered under the initiator's IP. A responder reports
+        // its own address as self and the initiator as target.
         auto pending=scope_pending_.find(ip);
-        if(pending==scope_pending_.end() || pending->second!=(target_addr&65535) || !scope_member_locked(ip,self_addr) || !scope_member_locked({},target_addr))return true;
+        if (pending==scope_pending_.end() || pending->second!=(target_addr&65535)) {
+          pending=std::find_if(scope_pending_.begin(),scope_pending_.end(),[&](const auto& request) {
+            return request.second==(self_addr&65535) && scope_member_locked(request.first,target_addr);
+          });
+        }
+        if (pending==scope_pending_.end()) return true;
         scope_pending_.erase(pending);
       }
     }

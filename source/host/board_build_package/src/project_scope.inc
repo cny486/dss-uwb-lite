@@ -43,6 +43,13 @@ bool SplitBackendServer::scope_packet_locked(const std::string& ip,const std::ve
     return true;
   }
   fast_requests_.erase(ip);
+  if (op==1 || op==5) {
+    const unsigned self=std::strtoul(suffix.c_str(),nullptr,16)&65535;
+    for (auto pending=scope_pending_.begin();pending!=scope_pending_.end();) {
+      if (pending->first==ip || pending->second==self) pending=scope_pending_.erase(pending);
+      else ++pending;
+    }
+  }
   if(op==4 && dest) scope_pending_[ip]=dest;
   return true;
 }

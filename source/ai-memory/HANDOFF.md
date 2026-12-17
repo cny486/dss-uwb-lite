@@ -2,6 +2,10 @@
 
 状态以[台账](REQUIREMENTS.md)为准。分支 new，起点 950a0a5。IMU 源码已提交为 d3cf65a，记忆升级与 DOC-006 同批保存，未推送。[迭代前原文](history/pre-DOC-005.md)仅供追溯，不沿用其中的旧同步状态和授权。
 
+## MERGE-001 · 合并 speedup-imu
+
+new e5b0023 合入 68a1f10，6 文件冲突已解决。三端构建、9 项测试及第二板六档采集回放见[验证](verification/MERGE-001.md)。2000 Hz 实收约 1744 帧/s，仍按 ISSUE-001 跟踪。后续需完整 GUI 和多站运动验证，未经新授权不继续操作设备。仅本地，未推送。
+
 ## WEB-001 · 本地进度看板
 
 从记忆目录双击 dashboard/Start.cmd，或执行 `node dashboard/build.cjs` 后打开 dashboard/progress.html。生成结果为本地快照，不入库；修改文档或提交后重新生成。历史事件来自台账提交，当前详情以工作区为准。换机需 Node.js 18+，缺少 Git 历史时仅按文档日期查看。未推送。

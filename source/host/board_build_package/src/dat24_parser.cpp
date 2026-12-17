@@ -193,7 +193,7 @@ AutoAdjustWaveMetrics extract_auto_adjust_metrics_24(const std::vector<uint8_t>&
 
 bool SplitBackendServer::try_handle_dat24_frame(const std::string& ip,
                                                 const std::vector<uint8_t>& frame,
-                                                bool check_timestamp){
+                                                bool check_timestamp, uint64_t session_id){
   DatFrameLayout layout = inspect_dat_frame(frame);
   if (!layout.valid) return false;
   // fields
@@ -230,12 +230,13 @@ bool SplitBackendServer::try_handle_dat24_frame(const std::string& ip,
       auto it = sensors_meta_.find(ip);
       if (it != sensors_meta_.end()) oldSuffix = it->second.uuidSuffix(6);
     }
-    if ((oldSuffix.empty() || oldSuffix == "000000") && !uuid6.empty() && uuid6 != "000000"){
-      record_sensor_uuid(ip, uuid_hex);
+    if (session_id != 0 && (oldSuffix.empty() || oldSuffix == "000000") && !uuid6.empty() && uuid6 != "000000"){
+      if (!record_sensor_uuid(ip, uuid_hex, session_id)) return true;
       simple_json::Value evUuid = simple_json::object();
       evUuid["kind"] = "event"; evUuid["event"] = "sensor_uuid"; evUuid["data"] = simple_json::object();
       evUuid["data"]["ip"] = ip; evUuid["data"]["uuid_full"] = uuid_hex; evUuid["data"]["uuid_suffix"] = uuid6;
       if (!uuid_display.empty()) evUuid["data"]["uuid_display"] = uuid_display;
+      tag_sensor_session(evUuid["data"], session_id);
       push_event(evUuid);
     }
   }

@@ -34,9 +34,10 @@ public:
     float labZoomFactor() const { return labZoomFactor_; }
     void fitToData();
     void setPreserveView(bool enabled) { preserveView_ = enabled; }
-    void setAdvancingStyles(const QSet<QString>& candidates, const QSet<QString>& confirmed) {
+    void setAdvancingStyles(const QSet<QString>& candidates, const QSet<QString>& confirmed, const QSet<QString>& optimized = {}) {
         candidates_ = candidates;
         confirmed_ = confirmed;
+        optimized_ = optimized;
     }
     void setPointMarks(const QString &selected, const QSet<QString> &verified) { selectedUuid_=selected; verifiedUuids_=verified; update(); }
 
@@ -85,7 +86,7 @@ private:
     bool hammerPointEnabled_ = false;
     Item hammerPoint_;
     QSet<QString> candidates_;
-    QSet<QString> confirmed_;
+    QSet<QString> confirmed_, optimized_;
     bool preserveView_ = false;
     QString selectedUuid_;
     QSet<QString> verifiedUuids_;

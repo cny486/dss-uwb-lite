@@ -1,6 +1,9 @@
 #include "imu.h"
+#include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
+#include "sdkconfig.h"
+#include "driver/gpio.h"
 #include "driver/i2c_master.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -16,7 +19,11 @@ typedef struct {
 } imu_command_t;
 
 enum { IMU_OK, IMU_INVALID, IMU_IO, IMU_RESOURCE };
-enum { REG_DIV = 0x19, REG_ACCEL = 0x3b, REG_POWER = 0x6b, REG_ID = 0x75 };
+enum { REG_DIV = 0x19, REG_FIFO_EN = 0x23, REG_INT_PIN = 0x37,
+       REG_INT_EN = 0x38, REG_INT_STATUS = 0x3a, REG_ACCEL = 0x3b,
+       REG_USER = 0x6a, REG_POWER = 0x6b, REG_COUNT = 0x72,
+       REG_FIFO = 0x74, REG_ID = 0x75 };
+enum { SAMPLE_BYTES = 14, BATCH_LIMIT = 8, TX_HEADROOM = 16 };
 static QueueHandle_t commands;
 static TaskHandle_t worker;
 static esp_timer_handle_t timer;
@@ -30,11 +37,35 @@ enum { IMU_MAX_HZ = 2000, IMU_BATCH_HZ = 250, IMU_MAX_READ_ERRORS = 3 };
 static uint8_t batch[((IMU_MAX_HZ + IMU_BATCH_HZ - 1) / IMU_BATCH_HZ) * 33];
 static unsigned read_errors;
 static size_t used;
+static uint64_t last_us;
+static struct {
+    uint32_t samples, tx_busy, tx_failed, io_failed, late, overflow;
+    size_t peak_pending;
+    uint64_t next_report, max_gap;
+} stats;
 
 static void flush_samples(void)
 {
-    if (used) tcp_queue_session_frame(batch, used, epoch);
+    if (!used) return;
+    // Account for dropped samples, not just the number of queue entries.
+    size_t pending = tcp_data_queue_pending(tcp_outgoing_queue);
+    if (pending > stats.peak_pending) stats.peak_pending = pending;
+    if (pending >= TCP_MAIN_TX_RECORDS - TX_HEADROOM) stats.tx_busy += used / 33;
+    else if (!tcp_queue_session_frame(batch, used, epoch)) stats.tx_failed += used / 33;
     used = 0;
+}
+
+static void report_stats(bool final)
+{
+    uint64_t now = esp_timer_get_time();
+    if (!final && now < stats.next_report) return;
+    stats.next_report = now + 10000000;
+    if (!final && !stats.tx_busy && !stats.tx_failed && !stats.late && !stats.io_failed) return;
+    printf("IMU epoch=%" PRIu32 " hz=%u samples=%" PRIu32 " max_gap_us=%" PRIu64
+           " late=%" PRIu32 " tx_peak=%zu tx_busy=%" PRIu32 " tx_failed=%" PRIu32
+           " i2c_errors=%" PRIu32 " overflow=%" PRIu32 "\n",
+           epoch, rate, stats.samples, stats.max_gap, stats.late, stats.peak_pending,
+           stats.tx_busy, stats.tx_failed, stats.io_failed, stats.overflow);
 }
 
 static bool connected(uint32_t expected)
@@ -56,19 +87,105 @@ static esp_err_t read_regs(uint8_t reg, uint8_t *data, size_t count)
     return i2c_master_transmit_receive(device, &reg, 1, data, count, 30);
 }
 
-static esp_err_t power(uint8_t value)
+static esp_err_t write_reg(uint8_t reg, uint8_t value)
 {
-    const uint8_t cmd[] = {REG_POWER, value};
+    const uint8_t cmd[] = {reg, value};
     return i2c_master_transmit(device, cmd, sizeof(cmd), 30);
+}
+
+#if CONFIG_DSS_IMU_FIFO
+static uint8_t chip_id;
+static bool fifo_active;
+#if CONFIG_DSS_IMU_INT_GPIO >= 0
+// Reuse the GPIO ISR service installed by main_code.c. No I2C or TCP in ISR.
+static const gpio_num_t int_pin = CONFIG_DSS_IMU_INT_GPIO;
+static bool irq_installed;
+static portMUX_TYPE irq_lock = portMUX_INITIALIZER_UNLOCKED;
+static uint64_t ready_us;
+
+static void data_ready(void *arg)
+{
+    BaseType_t wake = pdFALSE;
+    portENTER_CRITICAL_ISR(&irq_lock);
+    ready_us = esp_timer_get_time();
+    portEXIT_CRITICAL_ISR(&irq_lock);
+    xTaskNotifyFromISR((TaskHandle_t)arg, 1, eSetBits, &wake);
+    if (wake) portYIELD_FROM_ISR();
+}
+#endif
+
+static void disable_fifo(void)
+{
+    if (!fifo_active) return;
+#if CONFIG_DSS_IMU_INT_GPIO >= 0
+    if (irq_installed) {
+        gpio_intr_disable(int_pin);
+        gpio_isr_handler_remove(int_pin);
+        gpio_reset_pin(int_pin);
+        irq_installed = false;
+    }
+#endif
+    write_reg(REG_INT_EN, 0);
+    write_reg(REG_FIFO_EN, 0);
+    write_reg(REG_USER, 0);
+    write_reg(REG_USER, 0x04);
+    fifo_active = false;
+}
+
+static uint8_t enable_fifo(uint16_t hz)
+{
+    // RM-MPU-6000A-EN: DLPF=3 -> 1 kHz / (1 + SMPLRT_DIV).
+    // Reset only with USER_CTRL.FIFO_EN clear. Keep I2C_IF_DIS clear.
+    fifo_active = true;
+    uint8_t divider = 1000U / hz - 1U;
+    uint8_t check;
+    if (write_reg(REG_USER, 0) != ESP_OK || write_reg(REG_USER, 0x04) != ESP_OK ||
+        write_reg(REG_DIV, divider) != ESP_OK || read_regs(REG_DIV, &check, 1) != ESP_OK ||
+        check != divider || write_reg(REG_INT_PIN, 0) != ESP_OK ||
+        read_regs(REG_INT_STATUS, &check, 1) != ESP_OK) return IMU_IO;
+#if CONFIG_DSS_IMU_INT_GPIO >= 0
+    if (!GPIO_IS_VALID_GPIO(int_pin) || int_pin == 17 || int_pin == 18 ||
+        int_pin == 21 || int_pin == 36 || int_pin == 38 || int_pin == 39 ||
+        int_pin == 40 || int_pin == 45 || int_pin == 47 || int_pin == 4 ||
+        int_pin == 5) return IMU_INVALID;
+    gpio_config_t io = { .pin_bit_mask = 1ULL << int_pin, .mode = GPIO_MODE_INPUT,
+                         .pull_down_en = GPIO_PULLDOWN_ENABLE, .intr_type = GPIO_INTR_POSEDGE };
+    portENTER_CRITICAL(&irq_lock);
+    ready_us = 0;
+    portEXIT_CRITICAL(&irq_lock);
+    if (gpio_config(&io) != ESP_OK) return IMU_RESOURCE;
+    if (gpio_isr_handler_add(int_pin, data_ready, xTaskGetCurrentTaskHandle()) != ESP_OK) {
+        gpio_reset_pin(int_pin);
+        return IMU_RESOURCE;
+    }
+    irq_installed = true;
+#endif
+    // 0xf8 retains XYZ, temperature, gyro XYZ in register order.
+    if (write_reg(REG_FIFO_EN, 0xf8) != ESP_OK || write_reg(REG_USER, 0x40) != ESP_OK ||
+        write_reg(REG_INT_EN, CONFIG_DSS_IMU_INT_GPIO >= 0 ? 0x11 : 0x10) != ESP_OK)
+        return IMU_IO;
+    return IMU_OK;
+}
+#endif
+
+static void pause_sampling(void)
+{
+    used = 0;
+    if (rate) {
+        esp_timer_stop(timer);
+        report_stats(true);
+        rate = 0;
+    }
+#if CONFIG_DSS_IMU_FIFO
+    disable_fifo();
+#endif
 }
 
 static void stop(void)
 {
-    if (rate) esp_timer_stop(timer);
-    used = 0;
-    rate = 0;
+    pause_sampling();
     if (device) {
-        power(0x40); // SLEEP
+        write_reg(REG_POWER, 0x40); // SLEEP
         i2c_master_bus_rm_device(device);
         device = NULL;
     }
@@ -100,13 +217,18 @@ static uint8_t start_sensor(uint16_t hz)
         esp_err_t rc = read_regs(REG_ID, &id, 1);
         printf("IMU 0x%02x WHO_AM_I=0x%02x %s\n", addr, id, esp_err_to_name(rc));
         // Module revisions can change WHO_AM_I. Verify configuration below.
-        if (rc == ESP_OK) break;
+        if (rc == ESP_OK) {
+#if CONFIG_DSS_IMU_FIFO
+            chip_id = id;
+#endif
+            break;
+        }
         i2c_master_bus_rm_device(device);
         device = NULL;
     }
-    if (!device || power(0x80) != ESP_OK) return IMU_IO;
+    if (!device || write_reg(REG_POWER, 0x80) != ESP_OK) return IMU_IO;
     vTaskDelay(pdMS_TO_TICKS(110));
-    if (power(1) != ESP_OK) return IMU_IO; // PLL X gyro
+    if (write_reg(REG_POWER, 1) != ESP_OK) return IMU_IO; // PLL X gyro
     vTaskDelay(pdMS_TO_TICKS(50));
     // MPU6050: only write 0x19..0x1c. DLPF=0 enables 8 kHz gyro
     // updates, but acceleration remains at 1 kHz even in this mode.
@@ -147,8 +269,7 @@ static void configure(imu_command_t cmd)
     if (rate && ((rate > 200) != (cmd.hz > 200) ||
                  (rate > 1000) != (cmd.hz > 1000))) stop();
     if (rate) {
-        esp_timer_stop(timer);
-        rate = 0;
+        pause_sampling();
     } else {
         uint8_t status = start_sensor((uint16_t)cmd.hz);
         if (status != IMU_OK || !connected(epoch)) {
@@ -157,11 +278,34 @@ static void configure(imu_command_t cmd)
             return;
         }
         sequence = 0;
-        read_errors = 0;
     }
+    uint32_t poll_us = (1000000U + cmd.hz / 2) / cmd.hz;
+#if CONFIG_DSS_IMU_FIFO
+    // DLPF=3: FIFO needs an exact 8-bit divider. Restore full snapshot
+    // speed when switching away from a previously divided FIFO clock.
+    if (chip_id == 0x68 && 1000U % cmd.hz == 0 && 1000U / cmd.hz <= 256) {
+        uint8_t status = enable_fifo(cmd.hz);
+        if (status != IMU_OK) {
+            stop();
+            respond(status, 0, epoch);
+            return;
+        }
+        // Keep a watchdog even in IRQ mode. A missing wire cannot stall the task.
+        if (CONFIG_DSS_IMU_INT_GPIO >= 0) poll_us *= 3;
+        else if (poll_us < 10000) poll_us = 10000;
+    } else if (write_reg(REG_DIV, 0) != ESP_OK) {
+        stop();
+        respond(IMU_IO, 0, epoch);
+        return;
+    }
+#endif
+    memset(&stats, 0, sizeof(stats));
+    stats.next_report = esp_timer_get_time() + 10000000;
+    read_errors = 0;
     origin_us = esp_timer_get_time();
     slot = 1;
-    if (esp_timer_start_periodic(timer, (1000000U + cmd.hz / 2) / cmd.hz) != ESP_OK) {
+    last_us = 0;
+    if (esp_timer_start_periodic(timer, poll_us) != ESP_OK) {
         stop();
         respond(IMU_RESOURCE, 0, epoch);
         return;
@@ -170,30 +314,20 @@ static void configure(imu_command_t cmd)
     respond(IMU_OK, rate, epoch);
 }
 
-static void sample(void)
+static void publish(const uint8_t *data, uint64_t us)
 {
-    // A delayed worker can coalesce ticks. Count skipped periods, never replay them.
-    const int64_t now = esp_timer_get_time();
-    const uint32_t period = (1000000U + rate / 2) / rate;
-    const uint64_t due = (now - origin_us + period / 2) / period;
-    if (due < slot) return;
-    sequence += (uint32_t)(due - slot);
-    slot = due + 1;
-    uint8_t data[14];
-    if (read_regs(REG_ACCEL, data, sizeof(data)) != ESP_OK) {
-        // Skip a failed slot rather than reusing data or stopping on one NACK.
-        ++sequence;
-        flush_samples();
-        if (++read_errors >= IMU_MAX_READ_ERRORS) {
-            stop();
-            respond(IMU_IO, 0, epoch);
-        }
-        return;
+    if (last_us) {
+        uint64_t gap = us - last_us;
+        if (gap > stats.max_gap) stats.max_gap = gap;
+        if (gap > 1500000U / rate) ++stats.late;
     }
-    read_errors = 0;
-    uint64_t us = esp_timer_get_time();
+    last_us = us;
+    ++stats.samples;
+    // Leave room in the shared queue for UWB, control and IMUS replies.
+    // Keep incrementing sequence on a drop to make it visible at the host.
+    const uint32_t seq = sequence++;
     uint8_t frame[33] = {'I','M','U','D'};
-    for (unsigned i = 0; i < 4; ++i) frame[7-i] = sequence >> (8*i);
+    for (unsigned i = 0; i < 4; ++i) frame[7-i] = seq >> (8*i);
     for (unsigned i = 0; i < 8; ++i) frame[15-i] = us >> (8*i);
     memcpy(frame + 16, data, 6);
     memcpy(frame + 22, data + 8, 6);
@@ -203,12 +337,112 @@ static void sample(void)
     frame[28] = temp >> 8;
     frame[29] = temp & 255;
     memcpy(frame + 30, "EOF", 3);
-    ++sequence; // A full TX queue produces a visible gap, never a blocking retry.
     if (!connected(epoch)) return;
     memcpy(batch + used, frame, sizeof(frame));
     used += sizeof(frame);
     // At most eight samples per queue entry; keep low rates immediate.
     if (used >= sizeof(frame) * ((rate + IMU_BATCH_HZ - 1U) / IMU_BATCH_HZ)) flush_samples();
+}
+
+static void io_error(void)
+{
+    ++stats.io_failed;
+    stop();
+    respond(IMU_IO, 0, epoch);
+}
+
+#if CONFIG_DSS_IMU_FIFO
+static bool fifo_valid(void)
+{
+    uint8_t status;
+    if (read_regs(REG_INT_STATUS, &status, 1) != ESP_OK) {
+        io_error();
+        return false;
+    }
+    if (status & 0x10) {
+        // Oldest bytes were overwritten; alignment and yaw continuity are lost.
+        ++stats.overflow;
+        stop();
+        respond(IMU_IO, 0, epoch);
+        return false;
+    }
+    return true;
+}
+
+static void drain_fifo(void)
+{
+    if (!fifo_valid()) return;
+    uint8_t count[2], data[SAMPLE_BYTES * BATCH_LIMIT];
+    const uint32_t period = 1000000U / rate;
+    uint64_t anchor = esp_timer_get_time();
+#if CONFIG_DSS_IMU_INT_GPIO >= 0
+    portENTER_CRITICAL(&irq_lock);
+    uint64_t irq = ready_us;
+    portEXIT_CRITICAL(&irq_lock);
+    if (irq && irq <= anchor && anchor - irq < period) anchor = irq;
+#endif
+    // FIFO_COUNT_H latches both bytes. Never read a partial or empty sample.
+    if (read_regs(REG_COUNT, count, sizeof(count)) != ESP_OK) {
+        io_error();
+        return;
+    }
+    unsigned frames = ((count[0] << 8) | count[1]) / SAMPLE_BYTES;
+    if (!frames) return;
+    if (frames > 1024 / SAMPLE_BYTES || anchor <= (frames - 1) * period) {
+        io_error();
+        return;
+    }
+    uint64_t first = anchor - (frames - 1) * period;
+    // While the hardware FIFO is intact the sample clock is continuous.
+    // Smooth sub-period polling jitter without inventing time across a stall.
+    if (last_us) {
+        const uint64_t expected = last_us + period;
+        const int64_t error = (int64_t)first - (int64_t)expected;
+        if (error > -(int64_t)period && error < period) first = expected + error / 8;
+        if (first <= last_us) {
+            io_error();
+            return;
+        }
+    }
+    // Bound each I2C transfer and give pending stop/rate changes a chance.
+    const unsigned n = frames > BATCH_LIMIT ? BATCH_LIMIT : frames;
+    if (read_regs(REG_FIFO, data, n * SAMPLE_BYTES) != ESP_OK) {
+        // Read may have advanced the FIFO by a partial frame. Never retry blindly.
+        io_error();
+        return;
+    }
+    if (!fifo_valid()) return;
+    for (unsigned i = 0; i < n; ++i) publish(data + i * SAMPLE_BYTES, first + i * period);
+    if (frames > n) xTaskNotify(xTaskGetCurrentTaskHandle(), 1, eSetBits);
+}
+#endif
+
+static void sample(void)
+{
+#if CONFIG_DSS_IMU_FIFO
+    if (fifo_active) {
+        drain_fifo();
+        return;
+    }
+#endif
+    // A delayed worker can coalesce ticks. Count skipped periods, never replay them.
+    const int64_t now = esp_timer_get_time();
+    const uint32_t period = (1000000U + rate / 2) / rate;
+    const uint64_t due = (now - origin_us + period / 2) / period;
+    if (due < slot) return;
+    sequence += (uint32_t)(due - slot);
+    slot = due + 1;
+    uint8_t data[SAMPLE_BYTES];
+    if (read_regs(REG_ACCEL, data, sizeof(data)) != ESP_OK) {
+        flush_samples();
+        if (++read_errors < IMU_MAX_READ_ERRORS) {
+            ++sequence;
+            ++stats.io_failed;
+        } else io_error();
+        return;
+    }
+    read_errors = 0;
+    publish(data, esp_timer_get_time());
 }
 
 static void imu_task(void *arg)
@@ -223,6 +457,7 @@ static void imu_task(void *arg)
         }
         if ((events & 1) && rate) {
             sample();
+            if (rate) report_stats(false);
         }
     }
 }

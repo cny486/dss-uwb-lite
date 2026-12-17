@@ -333,7 +333,7 @@ private:
 
   // per-client loops
   void handle_control_client(SOCKET s);
-  void handle_sensors_client(SOCKET s, const std::string& ip);
+  void handle_sensors_client(SOCKET s, const std::string& ip, uint64_t sessionId);
   void handle_uwb_client(SOCKET s, const std::string& ip);
 
   // json helpers
@@ -392,7 +392,8 @@ private:
   std::string device_label(const std::string& ip);
   std::string resolve_sensor_target_ip(const std::string& token,
                                        std::string* matched_uuid_suffix = nullptr,
-                                       bool* remapped = nullptr);
+                                       bool* remapped = nullptr,
+                                       uint64_t* session_id = nullptr);
   simple_json::Value describe_sensor_target(const std::string& token,
                                             const std::string& resolved_ip,
                                             const std::string& matched_uuid_suffix,
@@ -423,7 +424,11 @@ private:
                              double* corrected_distance_meters,
                              double* offset_meters,
                              std::string* source) const;
-  void record_sensor_uuid(const std::string& ip, const std::string& uuid_full_hex);
+  bool record_sensor_uuid(const std::string& ip, const std::string& uuid_full_hex, uint64_t session_id);
+  static void tag_sensor_session(simple_json::Value& data, uint64_t session_id) {
+    data["session_id"] = std::to_string(session_id);
+    data["connection_session_id"] = static_cast<double>(session_id);
+  }
   void maybe_notify_first_dat_format(const std::string& ip, bool is_flag2);
   void validate_dat_timestamp(const std::string& ip,
                               const std::string& uuid_suffix,
@@ -464,7 +469,7 @@ private:
   bool enqueue_sensor_rx(const std::string& ip, uint64_t session_id, const uint8_t* data, size_t len);
   uint64_t begin_sensor_session(const std::string& ip);
   uint64_t current_sensor_session(const std::string& ip);
-  bool try_handle_ota(const std::string& ip, const uint8_t* data, size_t len);
+  bool try_handle_ota(const std::string& ip, uint64_t session_id, const uint8_t* data, size_t len);
   // Helper for auto-adjust based on metrics from DAT frames
   void maybe_adjust_gain(const std::string& ip,
                          const AutoAdjustWaveMetrics& metrics,
@@ -654,12 +659,12 @@ private:
   bool try_handle_ntp(const std::string& ip, const uint8_t* data, size_t len);
   bool try_handle_sync_result(const std::string& ip, const uint8_t* data, size_t len);
   bool try_handle_bat(const std::string& ip, const uint8_t* data, size_t len);
-  bool try_handle_sts3_status_frame(const std::string& ip, const std::vector<uint8_t>& frame);
-  bool try_handle_sta_status_frame(const std::string& ip, const std::vector<uint8_t>& frame);
+  bool try_handle_sts3_status_frame(const std::string& ip, uint64_t session_id, const std::vector<uint8_t>& frame);
+  bool try_handle_sta_status_frame(const std::string& ip, uint64_t session_id, const std::vector<uint8_t>& frame);
   bool try_handle_cpu_drift_status_frame(const std::string& ip, const std::vector<uint8_t>& frame);
   bool try_handle_cfg(const std::string& ip, const uint8_t* data, size_t len);
   // Extra query decoders
-  bool try_handle_version(const std::string& ip, const uint8_t* data, size_t len);
+  bool try_handle_version(const std::string& ip, uint64_t session_id, const uint8_t* data, size_t len);
   bool try_handle_pps(const std::string& ip, const uint8_t* data, size_t len);
   // UWB ranging result parser: STA\x00 UWB\x00 <10B LE para or legacy 8B para> EST
   bool try_handle_sta_uwb(const std::string& ip, const uint8_t* data, size_t len);
@@ -679,10 +684,10 @@ private:
   // DAT frame handlers (implemented in dedicated .cpp files)
   bool try_handle_dat18_frame(const std::string& ip,
                               const std::vector<uint8_t>& frame,
-                              bool check_timestamp = true);
+                              bool check_timestamp = true, uint64_t session_id = 0);
   bool try_handle_dat24_frame(const std::string& ip,
                               const std::vector<uint8_t>& frame,
-                              bool check_timestamp = true);
+                              bool check_timestamp = true, uint64_t session_id = 0);
   void publish_cloud_sensor_dat_frame(const std::string& ip,
                                       const std::string& uuid_full_hex,
                                       const std::string& uuid6,
@@ -825,7 +830,9 @@ private:
 
   // OTA sessions (implemented in ota.cpp)
   struct OtaSession {
-    std::vector<uint8_t> bin;
+    uint64_t connectionId{0};
+    uint64_t transferId{0};
+    std::shared_ptr<const std::vector<uint8_t>> bin;
     uint32_t totalPackets{0};
     size_t   chunk{5*1024};
     uint8_t  sd_slot{1};
@@ -843,7 +850,11 @@ private:
   bool ota_target_locked(const std::string& ip, const OtaSession& session);
   std::mutex ota_mtx_;
   std::map<std::string, OtaSession> ota_sessions_; // key: ip
-  bool ota_send_step1(const std::string& ip, const OtaSession& s);
+  bool ota_send_step1(const std::string& ip, const OtaSession& s, bool start = false);
+  bool ota_write(const std::string& ip, const OtaSession& s, const std::vector<uint8_t>& data,
+                 bool start, bool finish, int64_t packetIndex = -1);
+  simple_json::Value ota_broadcast(const std::vector<std::string>& ips, OtaSession& command,
+                                  int retries, int delayMs);
   bool ota_send_packet(const std::string& ip, uint32_t pktIndex, const OtaSession& s);
   bool ota_send_finish(const std::string& ip, const OtaSession& s);
   bool ota_parse_device_request(const char* buf, int len, uint64_t& pktIndexOut);
@@ -925,8 +936,8 @@ private:
   std::thread housekeeper_th_;
   void housekeeper_loop();
   void schedule_uuid_task(const std::string& ip, bool already_sent);
-  void schedule_ntp_task(const std::string& ip, int initial_delay_ms);
-  void clear_uuid_task(const std::string& ip);
+  void schedule_ntp_task(const std::string& ip, int initial_delay_ms, uint64_t session_id = 0);
+  void clear_uuid_task(const std::string& ip, uint64_t session_id = 0);
   void clear_ntp_task(const std::string& ip);
   bool is_sd_upload_active(const std::string& ip);
   void abort_sd_upload_on_reconnect(const std::string& ip, uint64_t new_session_id);

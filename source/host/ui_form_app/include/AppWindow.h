@@ -19,6 +19,7 @@
 #include <QPoint>
 #include <map>
 #include <functional>
+#include <optional>
 #include <vector>
 #include <utility>
 #include <cstdint>
@@ -52,6 +53,7 @@ class QTextTable;
 class QWidget;
 class IUwbApp;
 class UwbView;
+class ProjectDebugLog;
 class SystemFilePlotHostPage;
 class DeviceSettingsPanel;
 
@@ -318,10 +320,39 @@ private:
   enum class TunnelRole { Robot, InitialAnchor, AdvancingAnchor, Unknown };
   enum class TunnelTrackingStrategy { FourAnchors, AllAnchors };
 
+  enum TunnelLayer { CurrentMap = 0, ManualMap = 1, HistoryMap = 2, RemeasuredMap = 4 };
+  struct NetworkSolution {
+    QString batch;
+    QPointF position;
+  };
   struct TunnelDevice {
+    QJsonObject survey;
+    QString optimizationBatch;
+    NetworkSolution history, remeasured;
+    QJsonObject liveSurvey;
+    bool hasManualPosition() const {
+      return confirmed && (survey["source"] != "automatic" ||
+          (liveSurvey["manual_x"].isDouble() && liveSurvey["manual_y"].isDouble()));
+    }
+    QPointF firstPosition() const {
+      if (hasManualPosition() && liveSurvey["manual_x"].isDouble() && liveSurvey["manual_y"].isDouble())
+        return {liveSurvey["manual_x"].toDouble(),liveSurvey["manual_y"].toDouble()};
+      return {survey["original_x"].toDouble(liveSurvey["manual_x"].toDouble(position.x())),
+              survey["original_y"].toDouble(liveSurvey["manual_y"].toDouble(position.y()))};
+    }
     TunnelRole role = TunnelRole::Unknown;
     TunnelTrackingStrategy trackingStrategy = TunnelTrackingStrategy::FourAnchors;
+    int routeSide = -1; // -1 automatic, 0 left, 1 right, 2 unassigned
+    bool manualRanging = false;
+    QStringList rangingAnchors;
     bool confirmed = false;
+    // Live availability belongs to this workspace session, not the saved survey.
+    qint64 offlineSinceMs = -1;
+    qint64 lastExpiredMs = -1;
+    bool positionExpired = false;
+    bool hiddenOnMap = false;
+    bool skippedInLastBatch = false;
+    bool canRelocate = false;
     QPointF position;
     double height = 0.0;
     qint64 fixedAtMs = 0;
@@ -329,6 +360,15 @@ private:
   };
 
   struct TunnelFix {
+    qint64 startedMs = 0;
+    QJsonObject survey;
+    QPointF rawPosition, wallPoint;
+    bool hasWall = false;
+    bool applyWall = false;
+    QString segment, wallNote, measurementId;
+    double wallDeviation = 0;
+    bool residualIncreased = false;
+    QStringList wallReferences;
     QPointF position;
     double residual = 0.0;
     QStringList references;
@@ -351,11 +391,17 @@ private:
   void syncFusionMap();
   void showFusionLocalMap();
   void refreshTunnelDevices();
+  void updateTunnelAvailability(qint64 now);
+  bool tunnelFixExpired(const QString& key, const TunnelFix& fix) const;
   void renderTunnelMap(bool fit = false);
   TunnelRole tunnelRoleFromUuid(const QString& uuid) const;
   QString tunnelKeyForIp(const QString& ip) const;
   void refreshTunnelDeviceRows(const QStringList& ips, qint64 now);
   void createTunnelDeviceRow(int row, const QString& ip, const QString& key);
+  QString rangingStationIssue(const QString& key) const;
+  QString rangingAnchorIssue(const QString& key) const;
+  void setRangingAnchors(const QString& key, bool manual, const QStringList& anchors);
+  void showRangingAnchors(const QString& key, QWidget* button);
   void requestTunnelUuidUpdate(const QString& ip, const QString& value);
   void handleTunnelUuidResponse(const QJsonObject& response);
   void confirmTunnelUuid(const QString& ip, const QString& uuid);
@@ -364,6 +410,14 @@ private:
   void invalidateTunnelFix(const QString& key);
   void locateTunnelDevice(const QString& key);
   void setTunnelRobotTracking(const QString& key, bool enabled);
+  struct TunnelRouteState;
+  TunnelRouteState tunnelRouteState(const QString& target = {}, const QPointF* raw = nullptr) const;
+  QString tunnelRouteSummary() const;
+  void invalidateTunnelRouteCandidates();
+  struct TunnelSection;
+  TunnelSection tunnelSection(const QString& exclude = {}, bool fixedOnly = false) const;
+  void configureTunnelSection();
+  void setTunnelSection(const QString& mode, double heading, const QStringList& left, const QStringList& right);
   void confirmTunnelAnchor(const QString& key);
   void sendTunnelControlCommand(bool all);
   void refreshControlFilter();
@@ -382,7 +436,20 @@ private:
   QHash<QString, QStringList> flashRequests_;
   quint64 flashBatch_ = 0;
   void chooseTunnelRangePair();
-  void saveTunnelDevices();
+  bool saveTunnelDevices(const QByteArray& stagedRoute = {});
+  struct NetworkMeasurement;
+  bool measureTunnelNetwork(NetworkMeasurement& measurement);
+  void optimizeTunnelNetwork(bool remeasure = false);
+  QPointer<QDialog> remeasureDialog_;
+  struct RemeasureMap {
+    QMap<QString,QPointF> positions;
+    bool optimized = false;
+  };
+  std::optional<RemeasureMap> remeasureMap_;
+  void showRemeasureMap(const QMap<QString,QPointF>& positions, bool optimized = false);
+  void closeRemeasureMap();
+  int tunnelMapLayers_ = CurrentMap;
+  QString debugNetworkBatch_;
   void runTunnelRound();
   void measureTunnelTarget(const QString& uuid, bool advancing, const QString& partner = {});
   void setTunnelOtaState(const QString& ip, const QString& state, const QString& message);
@@ -454,6 +521,8 @@ private:
   void projectControls(QWidget* page, QVBoxLayout* layout);
 Q_SIGNALS:
   void workspaceChanged();
+  void tunnelSectionChanged();
+  void remeasureMapActiveChanged(bool active);
 private:
   void installFusionPages();
   void installFusionMeasure(QWidget* calibration, QWidget* control);
@@ -471,6 +540,14 @@ private:
   QSet<QString> tunnelTrackedRobots_;
   QString tunnelMeasuringKey_;
   QString tunnelRangeStage_;
+  struct NetworkStatus {
+    QString stage, reason;
+    int tasks = 0, failed = 0, anomalies = 0, retries = 0, extra = 0;
+    QString label(const QString& fallback) const;
+    QString detail() const;
+    QJsonObject statistics() const;
+  };
+  QHash<QString, NetworkStatus> networkStatus_;
   QHash<QString, QString> tunnelMeasureMessages_;
   QHash<QString, TunnelDevice> tunnelDevices_;
   QHash<QString, TunnelFix> tunnelFixes_;
@@ -479,6 +556,12 @@ private:
   QHash<QString, QString> tunnelOtaPhases_;
   QHash<QString, qint64> tunnelOtaWatchUntil_;
   QSet<QString> tunnelOtaWasOffline_;
+  QHash<QString, QString> otaFlashSession_, otaFlashIp_, otaUploadSession_;
+  QHash<QString, quint64> lastSensorGeneration_;
+  QHash<QString, int> stagedSlot_;
+  static qint64 navigationNow();
+  static qint64 navigationWallTime(qint64 timestamp);
+  bool acceptDeviceEvent(const QString& event, const QJsonObject& data);
   QHash<QString, QString> tunnelOtaUuidsByIp_;
   QVector<QPushButton*> tunnelOtaButtons_;
   bool tunnelMeasuring_ = false;
@@ -511,7 +594,7 @@ private:
     int totalRoundCount = 0;
     int successCount = 0;
     QHash<int, double> rangesByGroup;
-    QHash<int, qint64> rangeTimeByGroup;
+    QHash<int, qint64> rangeTimeByGroup; // navigationNow() when the accepted result reached the UI.
     int failedCount = 0;
     quint8 measureChannel = 0;
     qint64 elapsedMs = 0;
@@ -526,7 +609,7 @@ private:
 
   QHash<QString,QString> fastSessions_, fastCapable_;
   QSet<QString> fastParticipants_;
-  std::function<void(const QJsonObject&)> fastReceive_;
+  std::function<void(const QJsonObject&, qint64)> fastReceive_;
   int fastSequence_ = 0;
   bool fastScheduled_ = false;
   bool runFastRound(const QVector<UwbDeviceEntry>&, const QVector<AutoUwbScheduleItem>&,
@@ -582,6 +665,7 @@ private:
     double distance = -100.0;
     qint64 backendEventMs = 0;
     qint64 uiReceivedMs = 0;
+    qint64 navigationReceivedMs = 0;
   };
 
   void appendLog(const QString& s);
@@ -634,12 +718,14 @@ private:
                       quint32 targetAddr,
                       double distance,
                       qint64 backendEventMs = 0,
-                      qint64 uiReceivedMs = 0);
+                      qint64 uiReceivedMs = 0,
+                      qint64 navigationReceivedMs = 0);
   bool takeCachedUwbResult(const QString& senderIp,
                            quint32 targetAddr,
                            double* distanceOut,
                            qint64* backendEventMs = nullptr,
-                           qint64* uiReceivedMs = nullptr);
+                           qint64* uiReceivedMs = nullptr,
+                           qint64* navigationReceivedMs = nullptr);
   void appendAutoUwbFeedback(const QString& line);
   void ensureCalibrationUwb2FeedbackDialog();
   void appendCalibrationUwb2Feedback(const QString& line);
@@ -674,7 +760,8 @@ private:
   void clearAutoUwbRetryContexts();
   void markUwbDeviceRestart(const QString& ip);
   int currentUwbDeviceEpoch(const QString& ip) const;
-  bool waitForActiveAutoUwbResult(const QString& senderIp, quint32 targetAddr, double* distanceOut, QString* reason = nullptr);
+  bool waitForActiveAutoUwbResult(const QString& senderIp, quint32 targetAddr, double* distanceOut,
+                                  QString* reason = nullptr, qint64* navigationReceivedMs = nullptr);
   bool waitForUwbUuidRefresh(int waitMs = 1500);
   bool waitForCalibrationAck(int expectedDeviceCount,
                              int timeoutMs,
@@ -788,6 +875,10 @@ private:
   QString activeHammerLocalizationUuid_;
   QHash<quint32, double> activeHammerLocalizationRanges_;
   bool hasDynamicHammerPoint_ = false;
+  ProjectDebugLog* projectDebugLog_ = nullptr;
+  QString debugMeasurementId_;
+  int debugMeasurementRound_ = 0;
+  void tracePosition(QString event, QJsonObject values = {});
   bool uwbViewDebugEnabled_ = false;
   quint64 uwbCloudRangeSentCount_ = 0;
   quint64 uwbCloudRangeSkippedCount_ = 0;

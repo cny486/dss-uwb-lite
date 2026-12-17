@@ -33,7 +33,7 @@ bool AppWindow::runFastRound(const QVector<UwbDeviceEntry>& devices,
   };
   QHash<QString,int> pending;
   const auto queryDeadline=clock.elapsed()+500;
-  fastReceive_=[&](const QJsonObject& d){
+  fastReceive_=[&](const QJsonObject& d, qint64){
     const auto ip=d["ip"].toString();
     if(clock.elapsed()>=queryDeadline || d["code"].toInt()!=1 || !pending.contains(ip) || pending.value(ip)!=d["attempt"].toInt())return;
     fastSessions_[ip]=fastCapable_[ip]=d["session_id"].toString();pending.remove(ip);
@@ -61,8 +61,9 @@ bool AppWindow::runFastRound(const QVector<UwbDeviceEntry>& devices,
     reset(station);reset(dog);
     bool polled=false,finished=false,dogFailed=false,stationFailed=false,dogDone=false;
     double result=0;
+    qint64 resultReceivedMs=0;
     qint64 deadline=clock.elapsed()+800;
-    fastReceive_=[&](const QJsonObject& d){
+    fastReceive_=[&](const QJsonObject& d, qint64 receivedMs){
       const auto now=clock.elapsed();
       if(finished||now>=deadline||d["attempt"].toInt()!=id||!running()||!control.stationAvailable(item.group))return;
       const auto ip=d["ip"].toString();const int code=d["code"].toInt();
@@ -71,7 +72,7 @@ bool AppWindow::runFastRound(const QVector<UwbDeviceEntry>& devices,
         send(dog,address(station),10000+params,id);
       }else if(code==6 && ip==station.ip && polled){
         const double meters=d["distance"].toDouble();if(!std::isfinite(meters)||meters<=0)return;
-        result=meters;finished=true;
+        result=meters;resultReceivedMs=receivedMs;finished=true;
       }else if(code==3 && ip==dog.ip && polled && !dogFailed){
         dogDone=true;return;
       }else if((code==4 && ip==dog.ip && polled && !dogDone && !dogFailed) ||
@@ -88,7 +89,11 @@ bool AppWindow::runFastRound(const QVector<UwbDeviceEntry>& devices,
     reset(station);reset(dog);
     if(!running())break;
     if(result>0 && control.stationAvailable(item.group)){
+      if (uwbViewDebugEnabled_)
+        tracePosition("pair_result", {{"group", item.group}, {"sender_ip", dog.ip}, {"responder_ip", station.ip},
+            {"attempt_id", id}, {"distance_m", result}, {"N", n}, {"F", f}, {"T_ms", t}, {"W_ms", w}});
       report.rangesByGroup.insert(item.group,result);
+      report.rangeTimeByGroup.insert(item.group,resultReceivedMs);
       feedback(item.group,tr("快速 · %1 m").arg(result,0,'f',3));
     }else feedback(item.group,tr("快速 · 跳过"));
   }

@@ -7392,9 +7392,10 @@ void AppWindow::cacheUwbResult(const QString& senderIp,
                                quint32 targetAddr,
                                double distance,
                                qint64 backendEventMs,
-                               qint64 uiReceivedMs) {
+                               qint64 uiReceivedMs,
+                               qint64 navigationReceivedMs) {
   const QString key = makeUwbResultKey(senderIp, targetAddr);
-  uwbPendingResults_[key].push_back(CachedUwbResultEntry{distance, backendEventMs, uiReceivedMs});
+  uwbPendingResults_[key].push_back(CachedUwbResultEntry{distance, backendEventMs, uiReceivedMs, navigationReceivedMs});
   if (uwbWaitLoop_) uwbWaitLoop_->quit();
 }
 
@@ -7402,7 +7403,8 @@ bool AppWindow::takeCachedUwbResult(const QString& senderIp,
                                     quint32 targetAddr,
                                     double* distanceOut,
                                     qint64* backendEventMs,
-                                    qint64* uiReceivedMs) {
+                                    qint64* uiReceivedMs,
+                                    qint64* navigationReceivedMs) {
   const QString key = makeUwbResultKey(senderIp, targetAddr);
   auto it = uwbPendingResults_.find(key);
   if (it == uwbPendingResults_.end() || it->isEmpty()) return false;
@@ -7413,6 +7415,7 @@ bool AppWindow::takeCachedUwbResult(const QString& senderIp,
   if (distanceOut) *distanceOut = entry.distance;
   if (backendEventMs) *backendEventMs = entry.backendEventMs;
   if (uiReceivedMs) *uiReceivedMs = entry.uiReceivedMs;
+  if (navigationReceivedMs) *navigationReceivedMs = entry.navigationReceivedMs;
   return true;
 }
 
@@ -8258,12 +8261,13 @@ void AppWindow::handleAutoUwbMeasureFeedback(const QJsonObject& data) {
   if (uwbWaitLoop_) uwbWaitLoop_->quit();
 }
 
-bool AppWindow::waitForActiveAutoUwbResult(const QString& senderIp, quint32 targetAddr, double* distanceOut, QString* reason) {
+bool AppWindow::waitForActiveAutoUwbResult(const QString& senderIp, quint32 targetAddr, double* distanceOut,
+                                           QString* reason, qint64* navigationReceivedMs) {
   double distance = -100.0;
   constexpr qint64 kUwbActiveWaitSliceMs = 20;
 
   while (true) {
-    if (takeCachedUwbResult(senderIp, targetAddr, &distance)) {
+    if (takeCachedUwbResult(senderIp, targetAddr, &distance, nullptr, nullptr, navigationReceivedMs)) {
       if (distanceOut) *distanceOut = distance;
       QString invalidReason;
       if (!isAcceptableUwbDistance(distance, &invalidReason)) {
@@ -8311,7 +8315,7 @@ bool AppWindow::waitForActiveAutoUwbResult(const QString& senderIp, quint32 targ
     const QString resultIp = it->resultIp.isEmpty() ? it->senderIp : it->resultIp;
     const quint32 resultTargetAddr = it->resultTargetAddr == 0 ? targetAddr : it->resultTargetAddr;
     if (!resultIp.isEmpty() && resultIp != senderIp) {
-      if (takeCachedUwbResult(resultIp, resultTargetAddr, &distance)) {
+      if (takeCachedUwbResult(resultIp, resultTargetAddr, &distance, nullptr, nullptr, navigationReceivedMs)) {
         if (distanceOut) *distanceOut = distance;
         QString invalidReason;
         if (!isAcceptableUwbDistance(distance, &invalidReason)) {
@@ -8629,6 +8633,7 @@ void AppWindow::runAutoUwbRanging(const QVector<UwbDeviceEntry>& devices,
     bool retryLimitReached = false;
     double distance = -100.0;
     qint64 resultAtMs = 0;
+    qint64 navigationReceivedMs = 0;
     QString finalSenderUuid;
     QString finalTargetUuid;
     QString lastSenderIp;
@@ -8873,7 +8878,8 @@ void AppWindow::runAutoUwbRanging(const QVector<UwbDeviceEntry>& devices,
 
   QSet<int> stationDeviceIndices;
   for (int index = 0; index < devices.size(); ++index) {
-    if (stationUuidSet.contains(normalizeUuid6(devices[index].uuid6))) {
+    // A tunnel network schedule contains only anchors, including newly placed ones.
+    if (!debugNetworkBatch_.isEmpty() || stationUuidSet.contains(normalizeUuid6(devices[index].uuid6))) {
       stationDeviceIndices.insert(index);
     }
   }
@@ -9371,7 +9377,8 @@ void AppWindow::runAutoUwbRanging(const QVector<UwbDeviceEntry>& devices,
 
     QString reason = QStringLiteral("等待测距结果超时");
     double distance = -100.0;
-    const bool gotResult = waitForActiveAutoUwbResult(task.lastSenderIp, task.lastTargetAddr, &distance, &reason);
+    const bool gotResult = waitForActiveAutoUwbResult(task.lastSenderIp, task.lastTargetAddr, &distance,
+                                                      &reason, &task.navigationReceivedMs);
     int failureCountSnapshot = task.failureCount;
     bool terminalFailure = false;
     auto retryIt = uwbAutoRetryContexts_.find(task.lastSenderIp);
@@ -9435,8 +9442,11 @@ void AppWindow::runAutoUwbRanging(const QVector<UwbDeviceEntry>& devices,
     removeFailedPair(makeFailedPair(task));
     ++(*successMeasureCount);
     if (tunnelMeasuring_) {
+      if (uwbViewDebugEnabled_)
+        tracePosition("pair_result", {{"group", task.scheduleItem.group}, {"sender_ip", task.sender->ip},
+            {"responder_ip", task.target->ip}, {"distance_m", task.distance}, {"result_ms", task.resultAtMs}});
       tunnelRanges.insert(task.scheduleItem.group, task.distance);
-      tunnelRangeTimes.insert(task.scheduleItem.group, QDateTime::currentMSecsSinceEpoch());
+      tunnelRangeTimes.insert(task.scheduleItem.group, task.navigationReceivedMs);
     }
     if (rangeFeedback) {
       rangeFeedback(task.scheduleItem.group, QStringLiteral("成功 · %1 m").arg(task.distance, 0, 'f', 3));
@@ -10907,6 +10917,13 @@ void AppWindow::maybePromptOtaFlashAfterUpload(){
 
   otaUploadFlashPromptShown_ = true;
   otaUploadTrackingActive_ = false;
+  for (const auto& ip : otaUploadTargets_) {
+    const auto key = uploadIdentities_.value(ip);
+    if (tunnelOtaPhases_.value(key) != "staged" || stagedSlot_.value(key) != otaUploadSlot_) {
+      appendLog(tr("[OTA] 本批有设备未确认写入，已跳过自动烧录提示。"));
+      return;
+    }
+  }
 
   const auto answer = QMessageBox::question(this,
     QStringLiteral("OTA 发送完成"),
@@ -10943,19 +10960,7 @@ void AppWindow::onOtaFlashClicked(){
     else { const QString ip = pickTargetIp(); if (!ip.isEmpty()) targets << ip; }
   }
   if (targets.isEmpty()){ QMessageBox::information(this, QStringLiteral("无匹配设备"), QStringLiteral("没有可发送的目标")); return; }
-  if (!projectId_.isEmpty()) {
-    triggerOtaSdFlashForTargets(targets, slot, false);
-    return;
-  }
-  // 先确保 UI 进度有每个目标的行
-  for (const auto& ip : targets){ const QString disp = ip_uuid_suffix_.value(ip, ip); if (otaDlg_) otaDlg_->ensureTarget(ip, disp); }
-  if (q == QMessageBox::Yes){
-    QJsonObject p; p["slot"] = QString::number(slot); QJsonObject o; o["kind"]="request"; o["id"]="ui-ota-sd-broadcast"; o["action"]="ota_sd_flash_broadcast"; o["params"]=p; sendJson(o);
-    if (ui_.sys_status_texts_3) ui_.sys_status_texts_3->append(QStringLiteral("[OTA] SD 烧录触发 Step1 已请求后端群发"));
-  } else {
-    int sent=0; for (const auto& ip : targets){ QJsonObject p; p["ip"]=ip; p["slot"]=QString::number(slot); QJsonObject o; o["kind"]="request"; o["id"]=QString("ui-ota-sd-%1").arg(ip); o["action"]="ota_sd_flash"; o["params"]=p; sendJson(o); ++sent; }
-    if (ui_.sys_status_texts_3) ui_.sys_status_texts_3->append(QStringLiteral("[OTA] SD 烧录触发 Step1 已请求下发，共 %1 台").arg(sent));
-  }
+  triggerOtaSdFlashForTargets(targets, slot, q == QMessageBox::Yes);
 }
 
 // —— 保存历史 DAT 数据（一次性写入 data 目录，每设备一个文件） ——
@@ -12373,6 +12378,7 @@ void AppWindow::onSelectConditionClicked(){
 
 void AppWindow::handleAppAboutToQuit()
 {
+  if (remeasureDialog_ && remeasureDialog_->isVisible()) remeasureDialog_->reject();
   if (tunnelTrackingTimer_) tunnelTrackingTimer_->stop();
   uwbAutoCancelled_ = true;
   if (uwbWaitLoop_) uwbWaitLoop_->quit();
@@ -12485,7 +12491,37 @@ void AppWindow::onConnected(){
   }
   requestList();
 }
+// Session IDs are scoped to a backend and an IP. Do not apply queued events
+// from a retired connection to its replacement, including the general UI path.
+bool AppWindow::acceptDeviceEvent(const QString& event, const QJsonObject& data) {
+  const auto ip = data["ip"].toString();
+  const auto session = data["session_id"].toString();
+  const auto generation = session.toULongLong();
+  if (ip.isEmpty() || !generation) return true; // Legacy events without an ID.
+  const auto previous = lastSensorGeneration_.value(ip);
+  if (generation < previous) return false;
+  const bool lifecycle = event == "sensors_count_changed";
+  const bool opening = lifecycle && data["state"].toString() == "connected";
+  if (previous == generation && !fastSessions_.contains(ip)) return false;
+  if (opening || (generation > previous && !lifecycle)) {
+    const auto key = tunnelKeysByIp_.value(ip);
+    if (generation > previous && previous && !key.isEmpty()) {
+      robotImu_.remove(key);
+      auto nav = navigation_.find(key);
+      if (nav != navigation_.end()) nav->interrupt(tr("设备重新连接，请核对安装与航向"), navigationNow());
+    }
+    lastSensorGeneration_[ip] = generation;
+    fastSessions_[ip] = session;
+  } else if (lifecycle) {
+    lastSensorGeneration_[ip] = generation;
+  }
+  return true;
+}
+
 void AppWindow::onDisconnected(){
+  lastSensorGeneration_.clear();
+  otaFlashSession_.clear();
+  for (auto& nav : navigation_) nav.interrupt(tr("后端连接中断"), navigationNow());
   fastSessions_.clear();fastCapable_.clear();
   if(!fastParticipants_.isEmpty()) {uwbAutoCancelled_=true;if(uwbWaitLoop_)uwbWaitLoop_->quit();}
   projectReady_=false;projectEpoch_.clear();
@@ -12817,6 +12853,10 @@ QString AppWindow::requestDebounceKey(const QJsonObject& o) const {
     return QString();
   }
   if (o.value("id").toString().startsWith("ufst-")) return {};
+  // Consecutive network rounds and targeted repeats can send identical
+  // reset, responder and poll packets inside the button debounce window.
+  if (!debugNetworkBatch_.isEmpty() && uwbAutoSessionActive_ &&
+      action == QStringLiteral("send_raw") && o.value("id") == QStringLiteral("ui-send-uwb")) return {};
   QJsonObject normalized = o;
   normalized.remove(QStringLiteral("id"));
   return action + QStringLiteral("|") + QString::fromUtf8(QJsonDocument(normalized).toJson(QJsonDocument::Compact));
@@ -14532,6 +14572,9 @@ void AppWindow::processPendingSocketMessages(){
     }
     if (kind=="event"){
       const QString ev = o.value("event").toString();
+      if ((ev=="sensors_count_changed" || ev=="imu_sample" || ev=="imu_status" ||
+           ev=="sensor_status" || ev=="status_line" || ev=="sensor_uuid" ||
+           ev=="ota_state" || ev=="ota_progress") && !acceptDeviceEvent(ev, o["data"].toObject())) continue;
       if(ev=="sensors_count_changed") {
         const auto d=o["data"].toObject();const auto ip=d["ip"].toString(),session=d["session_id"].toString();
         const bool online=d["state"].toString()=="connected";
@@ -14541,11 +14584,14 @@ void AppWindow::processPendingSocketMessages(){
           if(fastParticipants_.contains(ip)){uwbAutoCancelled_=true;if(uwbWaitLoop_)uwbWaitLoop_->quit();}
         }
       }
+      const qint64 rangeReceivedMs = (ev=="uwb_result" || ev=="uwb_fast") ? navigationNow() : 0;
+      if (uwbViewDebugEnabled_ && (ev == "uwb_result" || ev == "uwb_fast" || ev == "uwb_measure_feedback"))
+        tracePosition("backend_event", {{"type", ev}, {"data", o["data"]}});
       if(ev=="uwb_fast") {
         const auto d=o["data"].toObject();const auto ip=d["ip"].toString(),session=d["session_id"].toString();
         if(fastReceive_ && fastParticipants_.contains(ip) && projectAllows(ip) && lastSensors_.contains(ip) &&
            d["epoch"].toString()==projectEpoch_ && !session.isEmpty() && fastSessions_.value(ip,session)==session)
-          fastReceive_(d);
+          fastReceive_(d, rangeReceivedMs);
         continue;
       }
       if(!fastParticipants_.isEmpty() && (ev=="uwb_measure_feedback" || ev=="uwb_result"))continue;
@@ -14619,7 +14665,7 @@ void AppWindow::processPendingSocketMessages(){
         auto& state = robotImu_[key];
         if (ev == "imu_sample") {
           state.sample = data;
-          state.received = QDateTime::currentMSecsSinceEpoch();
+          state.received = navigationNow();
           auto nav = navigation_.find(key);
           if (nav != navigation_.end() && !tunnelConflictingKeys_.contains(key) && projectAllows(ip) &&
               !tunnelOtaBusy(key) && !tunnelUuidUpdates_.contains(ip) &&
@@ -14635,7 +14681,11 @@ void AppWindow::processPendingSocketMessages(){
           state.hz = hz;
           const QStringList errors{QString(),tr("参数错误"),tr("传感器故障"),tr("资源不足")};
           state.error = errors.value(status,tr("未知错误"));
-          if (stopped) stopNavigation(key);
+          if (stopped) { stopNavigation(key); continue; }
+          auto nav = navigation_.find(key);
+          if (nav != navigation_.end() && (hz != nav->rate || !state.error.isEmpty())) {
+            nav->interrupt(state.error.isEmpty() ? tr("IMU 停止或频率变化") : state.error, navigationNow());
+          }
         }
         continue;
       }
@@ -14989,12 +15039,16 @@ void AppWindow::processPendingSocketMessages(){
         detail["source_uuid"]=tunnelKeyForIp(ip);detail["target_uuid"]=peer.isEmpty()?QString():tunnelKeyForIp(peer);
         detail["recorded_utc"]=QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
         detail["calibration_version"]=property("workspaceCalibrationVersion").toString();
+        if (!debugNetworkBatch_.isEmpty()) {
+          detail["batch_id"]=debugNetworkBatch_;
+          detail["round"]=debugMeasurementRound_;
+        }
         QFile records(workRoot()+"/01_raw_data/range_events.jsonl");
         const auto bytes=QJsonDocument(detail).toJson(QJsonDocument::Compact)+'\n';
         if(!records.open(QIODevice::Append|QIODevice::WriteOnly) || records.write(bytes)!=bytes.size())appendLog(tr("测距明细归档失败，请检查工作区权限。"));
         if (fusionSampling_) {
           if (raw.isDouble() && isAcceptableUwbDistance(rawDistance) && measureChannel == fusionChannel_)
-            cacheUwbResult(ip,targetAddr,rawDistance,static_cast<qint64>(data.value("backend_event_ms").toDouble()),QDateTime::currentMSecsSinceEpoch());
+            cacheUwbResult(ip,targetAddr,rawDistance,static_cast<qint64>(data.value("backend_event_ms").toDouble()),QDateTime::currentMSecsSinceEpoch(),rangeReceivedMs);
           continue;
         }
         const qint64 backendEventMs = static_cast<qint64>(data.value("backend_event_ms").toDouble());
@@ -15003,7 +15057,7 @@ void AppWindow::processPendingSocketMessages(){
         const bool samplingForCalibration = calibrationSessionActive_ || backendCalibrationMode;
         const bool waitingForUwbResult = singleUwbMeasureWait_.active || uwbAutoSessionActive_ || calibrationSessionActive_;
         if (!samplingForCalibration || waitingForUwbResult) {
-          cacheUwbResult(ip, targetAddr, finalDistance, backendEventMs, uiReceivedMs);
+          cacheUwbResult(ip, targetAddr, finalDistance, backendEventMs, uiReceivedMs, rangeReceivedMs);
         }
         if (isAcceptableUwbDistance(finalDistance)) {
           archiveUwbRawRange(selfAddr, targetAddr, rawDistance, finalDistance, measureChannel, backendEventMs,
@@ -15091,11 +15145,19 @@ void AppWindow::processPendingSocketMessages(){
         const QString state = data.value("state").toString();
         const QString message = data.value("message").toString();
         if (!otaActiveBatchTargets_.contains(ip)) continue;
+        const auto key = uploadIdentities_.value(ip);
+        if (key.isEmpty() || tunnelOtaUuidsByIp_.value(ip) != key || tunnelOtaPhases_.value(key) != "uploading") continue;
+        const auto session = data["session_id"].toString();
+        if (!session.isEmpty() && !otaUploadSession_.value(key).isEmpty() && session != otaUploadSession_.value(key)) continue;
         if (state == QStringLiteral("device_finished") || state == QStringLiteral("legacy_finish_sent")) {
-          setTunnelOtaState(ip, QStringLiteral("staged"), message);
+          const bool confirmed = state == QStringLiteral("device_finished");
+          const auto description = confirmed ? tr("已上传，待烧录 · 槽位 %1").arg(otaUploadSlot_)
+                                             : tr("结束包已发送，设备写入未确认 · 槽位 %1").arg(otaUploadSlot_);
+          if (confirmed) stagedSlot_[key] = otaUploadSlot_;
+          setTunnelOtaState(ip, confirmed ? QStringLiteral("staged") : QStringLiteral("unconfirmed"), description);
           if (otaUploadTrackingActive_ && otaUploadTargets_.contains(ip) && !otaUploadCompletedTargets_.contains(ip)) {
             otaUploadCompletedTargets_.insert(ip);
-            if (otaDlg_) otaDlg_->setStaged(ip, true);
+            if (otaDlg_) otaDlg_->setStaged(ip, confirmed);
             otaActiveBatchTargets_.removeAll(ip);
             refreshOtaOverallProgress();
             if (!otaPendingBatchTargets_.isEmpty()) startNextOtaUploadBatch();
@@ -15103,14 +15165,14 @@ void AppWindow::processPendingSocketMessages(){
               QTimer::singleShot(0, this, &AppWindow::maybePromptOtaFlashAfterUpload);
             }
           }
-        } else if (state == QStringLiteral("upload_timeout")) {
+        } else if (state == QStringLiteral("upload_timeout") || state == "upload_failed") {
           setTunnelOtaState(ip, QStringLiteral("failed"), message);
           otaActiveBatchTargets_.removeAll(ip);
           if (!otaPendingBatchTargets_.isEmpty()) startNextOtaUploadBatch();
         } else {
           setTunnelOtaState(ip, {}, message);
         }
-        if (otaDlg_) otaDlg_->setStatus(ip, otaUploadCompletedTargets_.contains(ip) ? tr("发送完成 · %1").arg(message) : message);
+        if (otaDlg_) otaDlg_->setStatus(ip, tunnelOtaMessages_.value(key, message));
         if (!message.isEmpty()) appendLog(QStringLiteral("[OTA] %1: %2").arg(ip, message));
         continue;
       }

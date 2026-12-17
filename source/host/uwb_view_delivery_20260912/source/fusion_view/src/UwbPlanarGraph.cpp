@@ -476,8 +476,8 @@ void UwbPlanarGraph::paintEvent(QPaintEvent *event) {
         painter.drawText(QPointF(-metrics.horizontalAdvance(title)/2,0),title);
         painter.restore();
     };
-    drawAxis(true,dispMinX,dispMinX+dispXSpan,kLabTickX,QStringLiteral("隧道纵向 X（m）"));
-    drawAxis(false,dispMinY,dispMinY+dispYSpan,kLabTickY,QStringLiteral("横向 Y（m）"));
+    drawAxis(true,dispMinX,dispMinX+dispXSpan,kLabTickX,QStringLiteral("横向 X（m）"));
+    drawAxis(false,dispMinY,dispMinY+dispYSpan,kLabTickY,QStringLiteral("隧道纵向 Y（m）"));
     painter.setClipRect(plotRect);
 #else
     // 网格线从 disp 范围内对齐到刻度步长的起点开始绘制
@@ -555,7 +555,7 @@ void UwbPlanarGraph::paintEvent(QPaintEvent *event) {
             painter.drawPolygon(QPolygonF{p + QPointF(0,-7), p + QPointF(7,0), p + QPointF(0,7), p + QPointF(-7,0)});
         } else {
 #ifdef DSS_UWB_ONLY
-            painter.setBrush(QColor("#167d75"));
+            painter.setBrush(QColor(optimized_.contains(item.uuid)?"#28a745":confirmed_.contains(item.uuid)?"#167d75":"#dc322f"));
             painter.drawRect(QRectF(p-QPointF(5,5),QSizeF(10,10)));
 #else
             painter.setBrush(confirmed_.contains(item.uuid) ? QColor(40,153,90) : QColor(220,50,47));
@@ -636,7 +636,7 @@ void UwbPlanarGraph::paintEvent(QPaintEvent *event) {
         for (const Item &item : stations_) {
             const QPointF p = mapToPixel(item.point);
 #ifdef DSS_UWB_ONLY
-            painter.setPen(candidates_.contains(item.uuid) ? QColor("#b86d12") : QColor("#167d75"));
+            painter.setPen(QColor(candidates_.contains(item.uuid)?"#b86d12":optimized_.contains(item.uuid)?"#28a745":confirmed_.contains(item.uuid)?"#167d75":"#dc322f"));
 #endif
             drawDevice(item, p);
         }

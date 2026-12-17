@@ -99,6 +99,7 @@ public:
     void showLiveAdvancingStations();
     void archiveFusionMap();
     void setAdvancingStations(const QJsonArray& stations);
+    void setRemeasurePreview(const QJsonArray& stations, bool active);
     QJsonArray displayedDevicePoints() const;
 #endif
 

@@ -174,6 +174,8 @@ bool AppWindow::editMembers(QStringList ids,bool add) {
     if(!changed){updateProjectPanel();return true;}
     if(!add){
         for(const auto& key:ids){invalidateTunnelFix(key);tunnelDevices_.remove(key);}
+        for (auto& device : tunnelDevices_)
+            for (const auto& key : ids) device.rangingAnchors.removeAll(key);
         tunnelFixes_.clear();saveTunnelDevices();
     }
     projectLog((add?tr("加入 "):tr("移出 "))+ids.join(","));

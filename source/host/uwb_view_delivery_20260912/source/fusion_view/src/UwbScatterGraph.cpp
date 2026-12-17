@@ -262,8 +262,8 @@ UwbScatterGraph::UwbScatterGraph(QObject *parent)
 
 #ifdef DSS_UWB_ONLY
     for (auto* axis : {xAxis_,yAxis_,zAxis_}) axis->setFormatter(new TunnelAxisFormatter);
-    xAxis_->setTitle(QStringLiteral("隧道纵向 X（m）"));
-    zAxis_->setTitle(QStringLiteral("横向 Y（m）"));
+    xAxis_->setTitle(QStringLiteral("横向 X（m）"));
+    zAxis_->setTitle(QStringLiteral("隧道纵向 Y（m）"));
     yAxis_->setTitle(QStringLiteral("高度 Z（m）"));
 #else
     xAxis_->setTitle(QStringLiteral("X / m"));
@@ -299,7 +299,7 @@ UwbScatterGraph::UwbScatterGraph(QObject *parent)
     stationSeries_->setName(QStringLiteral("已知基站"));
     stationSeries_->setItemLabelFormat(QStringLiteral("基站 @xLabel, @zLabel, @yLabel"));
 #ifdef DSS_UWB_ONLY
-    stationSeries_->setBaseColor(QColor("#167d75"));
+    stationSeries_->setBaseColor(QColor("#dc322f"));
     stationSeries_->setMesh(QAbstract3DSeries::MeshCube);
 #else
     stationSeries_->setBaseColor(QColor(220, 50, 47));
@@ -369,6 +369,12 @@ UwbScatterGraph::UwbScatterGraph(QObject *parent)
     confirmedSeries_->setMesh(QAbstract3DSeries::MeshCube);
     confirmedSeries_->setItemSize(0.16f);
     scatter_->addSeries(confirmedSeries_);
+    optimizedSeries_=new QScatter3DSeries;
+    optimizedSeries_->setName(QStringLiteral("联合优化"));
+    optimizedSeries_->setBaseColor(QColor("#28a745"));
+    optimizedSeries_->setMesh(QAbstract3DSeries::MeshSphere);
+    optimizedSeries_->setItemSize(0.16f);
+    scatter_->addSeries(optimizedSeries_);
 #endif
     scatter_->addSeries(tagSeriesGreen_);
     scatter_->addSeries(tagSeriesYellow_);
@@ -562,7 +568,8 @@ void UwbScatterGraph::updateData(const std::vector<QVector3D> &stations,
     // ── 基站散点 ──
     // Q3DScatter(X, Y, Z) 中：图表 Y（垂直）= 物理 Z（高度），图表 Z（深度）= 物理 Y（地面）
     auto *stationArray = new QScatterDataArray;
-    QScatterDataArray candidates, confirmed;
+    QScatterDataArray candidates, confirmed, optimized;
+    optimizedIndices_.clear();
     candidateIndices_.clear();
     confirmedIndices_.clear();
     stationIndices_.clear();
@@ -575,6 +582,8 @@ void UwbScatterGraph::updateData(const std::vector<QVector3D> &stations,
         if (candidateSeries_ && candidates_.contains(uuid)) {
             candidates.push_back(point);
             candidateIndices_.push_back(i);
+        } else if (optimizedSeries_ && optimized_.contains(uuid)) {
+            optimized.push_back(point);optimizedIndices_.push_back(i);
         } else if (confirmedSeries_ && confirmed_.contains(uuid)) {
             confirmed.push_back(point);
             confirmedIndices_.push_back(i);
@@ -585,6 +594,7 @@ void UwbScatterGraph::updateData(const std::vector<QVector3D> &stations,
     }
     stationSeries_->dataProxy()->resetArray(stationArray);
     if (candidateSeries_) candidateSeries_->dataProxy()->resetArray(new QScatterDataArray(std::move(candidates)));
+    if (optimizedSeries_) optimizedSeries_->dataProxy()->resetArray(new QScatterDataArray(std::move(optimized)));
     if (confirmedSeries_) confirmedSeries_->dataProxy()->resetArray(new QScatterDataArray(std::move(confirmed)));
 
     // ── 从机散点 ──
@@ -773,7 +783,7 @@ void UwbScatterGraph::updateData(const std::vector<QVector3D> &stations,
             label->setBackgroundEnabled(false);
 #endif
 #ifdef DSS_UWB_ONLY
-            label->setTextColor(candidates_.contains(label->text()) ? QColor("#b86d12") : QColor("#167d75"));
+            label->setTextColor(QColor(candidates_.contains(label->text())?"#b86d12":optimized_.contains(label->text())?"#28a745":confirmed_.contains(label->text())?"#167d75":"#dc322f"));
 #else
             label->setTextColor(QColor(220, 50, 47));
 #endif  // 红色，与基站颜色一致
@@ -948,8 +958,8 @@ void UwbScatterGraph::finishGraphClick(const QPoint &screenPos,unsigned int toke
     QString text;
     QString pointUuid;
 
-    if (series == stationSeries_ || series == candidateSeries_ || series == confirmedSeries_) {
-        const auto& indices = series == stationSeries_ ? stationIndices_ : series == candidateSeries_ ? candidateIndices_ : confirmedIndices_;
+    if (series == stationSeries_ || series == candidateSeries_ || series == confirmedSeries_ || series == optimizedSeries_) {
+        const auto& indices = series == stationSeries_ ? stationIndices_ : series == candidateSeries_ ? candidateIndices_ : series == optimizedSeries_ ? optimizedIndices_ : confirmedIndices_;
         if (itemIdx < 0 || size_t(itemIdx) >= indices.size()) return;
         itemIdx = indices[itemIdx];
         if (itemIdx >= static_cast<int>(cachedStations_.size())) return;
