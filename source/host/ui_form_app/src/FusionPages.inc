@@ -9,6 +9,15 @@
 #include <QTabBar>
 #include <QSettings>
 #include "TunnelRounds.h"
+#include "../../common/DistanceProfile.h"
+
+namespace {
+constexpr auto calibrationRoundsKey = "positioning/calibrationRounds";
+int configuredCalibrationRounds() {
+  const int n = QSettings("dss","uwb_station_fusion").value(calibrationRoundsKey,distance_profile::defaultRounds).toInt();
+  return n>=distance_profile::minRounds && n<=distance_profile::maxRounds ? n : distance_profile::defaultRounds;
+}
+}
 
 void AppWindow::installFusionPages() {
   auto* tabs = tunnelTabs_;
@@ -47,7 +56,7 @@ void AppWindow::installFusionPages() {
   arrow(-1); strip->addWidget(appearance,1); arrow(1);
   appearance->layout()->setContentsMargins(2,2,2,2);
   appearance->show();
-  setWindowTitle(tr("UWB Station Lite · Fusion 07"));
+  setWindowTitle(tr("UWB Station Lite · Fusion 09"));
   QSettings cfg("dss","uwb_station_fusion");
   auto* net = new QGroupBox(tr("网络"));
   grid->addWidget(net,0,0);
@@ -96,7 +105,14 @@ void AppWindow::installFusionPages() {
   };
   connect(rounds, &QSpinBox::valueChanged, rounds, updateRequired);
   updateRequired(rounds->value());
+  f->addRow(new QLabel(tr("全局变量 · 所有工程和自由模式共用")));
   f->addRow(tr("推进基站测量轮数（全局）"), rounds);
+  auto* calibrationRounds = new QSpinBox;
+  calibrationRounds->setObjectName("calibrationRounds");
+  calibrationRounds->setRange(distance_profile::minRounds,distance_profile::maxRounds);
+  calibrationRounds->setSuffix(tr(" 轮 / 组"));
+  f->addRow(tr("基站标定轮数（全局）"),calibrationRounds);
+  f->addRow(new QLabel(tr("当前工作区")));
   auto* repeat=number(tr("合格轮次坐标最大偏差"),"Fusion/repeat",0.01,20,0.75);
   auto* interval=new QSpinBox;interval->setRange(250,60000);interval->setSuffix(" ms");interval->setValue(cfg.value("Fusion/interval",1000).toInt());f->addRow(tr("跟踪定时周期"),interval);
   auto* fast=new QCheckBox(tr("快速实时定位（仅机器狗跟踪）"));f->addRow(fast);
@@ -108,6 +124,7 @@ void AppWindow::installFusionPages() {
   auto* hint=new QLabel(tr("有效宽度为两侧天线间距，不是隧道直径。跟踪周期不代表实际测距耗时。"));hint->setWordWrap(true);f->addRow(hint);
   connect(defaults,&QPushButton::clicked,constraints,[=]{
     rounds->setValue(tunnel_rounds::defaultCount);
+    calibrationRounds->setValue(distance_profile::defaultRounds);
     width->setValue(0);residual->setValue(0.5);repeat->setValue(0.75);interval->setValue(1000);
     fast->setChecked(false);samples->setCurrentText("3");failures->setValue(5);stall->setValue(100);grace->setValue(100);
   });
@@ -121,20 +138,22 @@ void AppWindow::installFusionPages() {
     tunnelTrackingTimer_->setInterval(interval->value());
     QSettings global("dss","uwb_station_fusion");
     global.setValue(tunnel_rounds::settingsKey, rounds->value());
+    global.setValue(calibrationRoundsKey,calibrationRounds->value());
     global.sync();
     if (global.status()!=QSettings::NoError) {
       hint->setText(tr("工作区参数已保存，全局测量轮数保存失败。"));
       return;
     }
-    hint->setText(tr("已保存，下一次定位生效。推进基站测量轮数适用于所有工程和自由模式。"));
+    hint->setText(tr("已保存，两项全局轮数从下一次测量或标定生效。"));
   });
   auto reload=[=,this]{QSettings s(workSettings(),QSettings::IniFormat);
     rounds->setValue(tunnel_rounds::configuredCount());
+    calibrationRounds->setValue(configuredCalibrationRounds());
     fast->setChecked(s.value("Fusion/fast",false).toBool());samples->setCurrentText("3");samples->setCurrentText(s.value("Fusion/N",3).toString());failures->setValue(s.value("Fusion/F",5).toInt());stall->setValue(s.value("Fusion/T",100).toInt());grace->setValue(s.value("Fusion/W",100).toInt());
     width->setValue(s.value("Fusion/width",0).toDouble());residual->setValue(s.value("Fusion/residual",0.5).toDouble());repeat->setValue(s.value("Fusion/repeat",0.75).toDouble());interval->setValue(s.value("Fusion/interval",1000).toInt());
     if(auto* w=findChild<QDoubleSpinBox*>("fusionPanelWidth"))w->setValue(width->value());
     if(auto* h=findChild<QDoubleSpinBox*>("advancingHeight")){QSignalBlocker block(h);h->setValue(s.value("Fusion/advancingHeight",0).toDouble());}
-    hint->setText(tr("推进基站测量轮数适用于所有工程和自由模式，其他定位参数按工作区保存。"));
+    hint->setText(tr("两项全局轮数适用于所有工程和自由模式，其他定位参数按工作区保存。"));
   };connect(this,&AppWindow::workspaceChanged,body,reload);reload();
   tabs->setCurrentWidget(tunnelMapPage_);
 }

@@ -15,6 +15,12 @@ public:
     struct State {
         int frontAxis=1;
         QPointF position;
+        QPointF legOrigin;
+        QPointF legFix; // last accepted UWB position in this leg, before any extrapolation
+        double legRotation=0;
+        qint64 departureUs=0;
+        bool aidedLeg=false; // set by accepted UWB, including during replay
+        bool lostPosition=false; // missing displacement until a new UWB anchor
         QVector3D velocity, ba, bg;
         QQuaternion attitude;
         double P[15][15]{};
@@ -32,6 +38,11 @@ public:
         bool disturbed = false;
         QVector3D restUp; // body-frame vertical at a confirmed stop, zero otherwise
         bool parked = false; // device-time decision, also applied on delayed UWB replay
+        bool departing = false, settled = false;
+        bool cancelLeg = false, invalidLeg = false;
+        double segmentStartYaw=0;
+        qint64 departureUs=0;
+        QPointF legDelta;
     };
     struct Snapshot { Step input; State after; };
     std::deque<Snapshot> history;
@@ -46,12 +57,17 @@ public:
     bool ownsTracking = false, debug = false;
     qint64 calibrationStart = 0;
     int reference = 0;
+    double mountingDeg = 0; // CCW from the horizontal reference to the dog's nose
     bool segmented=false, useUwb=true, endpointCorrected=false;
+    qint64 endpointFixMs=0;
     SegmentIntegrator segment;
     QPointF segmentImu;
+    // A later clean leg still starts at the previous estimated position.
+    bool estimatedEndpoint=false, estimatedImu=false;
+    bool showingEstimate() const { return segmented && (debug ? estimatedImu : estimatedEndpoint); }
     QPointF displayed() const { return debug ? (segmented ? segmentImu : inertial.position) : reliable; }
-    bool fresh(qint64 now) const { return debug ? imuCurrent(now) : trusted(now); }
-    bool headingValid(qint64 now) const { return imuCurrent(now) && (debug || (source==Estimate && trusted(now))); }
+    bool fresh(qint64 now) const { return debug ? imuCurrent(now) && !inertial.lostPosition : trusted(now); }
+    bool headingValid(qint64 now) const { return imuCurrent(now) && fresh(now) && (debug || source==Estimate); }
     double heading() const;
     bool active() const { return stage == Running || stage == Interrupted; }
     int freshMs(int minimum=500) const { return qMax(minimum,1500/qMax(1,rate)); }
@@ -67,7 +83,8 @@ public:
     void markMissedRound();
     void setDeviceContext(const QString& key, bool online, bool otaBusy);
     void start(QPointF origin, double yaw, qint64 now);
-    void observe(QPointF xy, double residual, qint64 ms, qint64 now, bool scheduled = false);
+    void observe(QPointF xy, double residual, qint64 ms, qint64 now, bool scheduled = false,
+                 qint64 firstRangeMs = 0);
     QString status(qint64 now) const;
     bool trusted(qint64 now) const;
     void tick(qint64 now);
@@ -87,8 +104,17 @@ private:
     QVector3D motionMean;
     qint64 lastMotion = 0;
     double pendingResidual = 0;
+    bool pendingReanchor=false;
     bool catchingUp = false, needPair = false, initialRest = true, movingFix = false;
-    struct Observation { QPointF xy; double residual; qint64 ms, arrival; bool scheduled; };
+    struct Observation { QPointF xy; double residual; qint64 ms, arrival; bool scheduled; qint64 firstRangeMs; };
+    qint64 endpointSince = 0, acceptedFirstRange = 0, acceptedArrival = 0;
+    double acceptedResidual = 0;
+    qint64 lostSince=0; // while invalid, advances to the last break in the current stop
+    QString lostReason;
+    void correctEndpoint(qint64 now);
+    QStringList motionLog;
+    QVector<qint64> trackUs, comparisonUs;
+    void refineTrail(QVector<QPointF>& points, const QVector<qint64>& stamps, const State& live);
     std::deque<Observation> waiting;
     QString identity, lastFaultLog, lastRecoveryLog, terminalFault;
     bool online = true, otaBusy = false;

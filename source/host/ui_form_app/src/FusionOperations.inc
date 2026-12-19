@@ -27,6 +27,9 @@ void AppWindow::installFusionOperations() {
   auto* local=new QWidget(planar);
   auto* grid=new QGridLayout(local);grid->setContentsMargins(0,0,0,0);
   grid->addWidget(tunnelPlot_,0,0);
+  tunnelMapZoom_ = new TunnelMapZoom(tunnelPlot_, local);
+  grid->addWidget(tunnelMapZoom_, 1, 0);
+  grid->setRowStretch(0, 1);
   // renderTunnelMap creates one text item per device. Preserve the key across zoom/pan replots.
   connect(tunnelPlot_, &QCustomPlot::afterLayout, this, [this] {
     const auto bounds = tunnelPlot_->axisRect()->rect();
@@ -148,8 +151,9 @@ void AppWindow::installFusionOperations() {
       const auto formatTime = [](qint64 ms) {
         return ms ? QDateTime::fromMSecsSinceEpoch(navigationWallTime(ms)).toString("HH:mm:ss.zzz") : tr("暂无");
       };
+      const auto fixTime=navigation->segmented ? navigation->endpointFixMs : navigation->corrected;
       lines << navigation->status(navigationNow())
-            << tr("最近 UWB 实测 %1 · 上次融合校正 %2").arg(formatTime(navigation->measuredMs), formatTime(navigation->corrected));
+            << tr("最近 UWB 实测 %1 · 上次融合校正 %2").arg(formatTime(navigation->measuredMs), formatTime(fixTime));
       if (!navigation->firstFault.isEmpty()) lines << navigation->firstFault;
       if (!navigation->recoveryLog.isEmpty()) lines << navigation->recoveryLog;
     }

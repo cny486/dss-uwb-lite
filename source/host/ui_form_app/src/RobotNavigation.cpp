@@ -67,13 +67,49 @@ void constrainGravity(State& s, QVector3D force, double dt) {
     s.P[0][0]=pxx; s.P[0][1]=s.P[1][0]=pxy; s.P[1][1]=pyy;
 }
 double norm(const QPointF& xy) { return std::hypot(xy.x(),xy.y()); }
+double referenceAngle(const QQuaternion& attitude, int reference) {
+    const auto x=attitude.rotatedVector(axis(reference));
+    return qRadiansToDegrees(std::atan2(double(x.y()),double(x.x())));
+}
+QPointF rotateXY(const QPointF& v,double radians) {
+    const double c=std::cos(radians), s=std::sin(radians);
+    return {c*v.x()-s*v.y(),s*v.x()+c*v.y()};
+}
 bool finiteState(const State& s) {
     return std::isfinite(s.sigma()) && std::isfinite(norm(s.position)) &&
            std::isfinite(s.velocity.length()) && std::isfinite(s.attitude.length());
 }
 void predict(State& s, const RobotNavigation::Step& u, bool restConfirmed) {
     const double dt = u.dt;
-    if(u.parked) {
+    if(u.departing) {
+        s.legOrigin=s.position;
+        s.departureUs=u.departureUs;
+        // A previous UWB update may have changed the live attitude. Keep its
+        // heading when using a vector integrated in the independent IMU frame.
+        s.legRotation=qDegreesToRadians(s.yaw()-u.segmentStartYaw);
+        s.aidedLeg=false;
+    }
+    if(u.parked || u.invalidLeg) {
+        if(u.settled || u.cancelLeg || u.invalidLeg) {
+            // A displacement computed from the same IMU is not an independent
+            // observation. Replace only an unaided leg. With a fix in this leg,
+            // constrain terminal velocity in the filter, keeping the UWB anchor.
+            if(u.invalidLeg) {
+                if(!s.lostPosition && s.departureUs)
+                    s.position=s.aidedLeg ? s.legFix : s.legOrigin;
+                s.lostPosition=true;
+            } else if(!s.lostPosition && !s.aidedLeg) {
+                s.position=s.legOrigin+rotateXY(u.legDelta,s.legRotation);
+            } else if(!s.lostPosition && u.settled) {
+                for(int i=0;i<3;++i) update(s,3+i,-s.velocity[i],.0025);
+            }
+            // Next departure starts at rest, without velocity correlations
+            // from the previous walk (including when this stop is replayed).
+            for(int i=3;i<6;++i) {
+                for(int j=0;j<15;++j) s.P[i][j]=s.P[j][i]=0;
+                s.P[i][i]=.0025;
+            }
+        }
         if(!u.restUp.isNull()) {
             const auto vertical=s.attitude.rotatedVector(u.restUp);
             s.attitude=(QQuaternion::rotationTo(vertical,{0,0,1})*s.attitude).normalized();
@@ -83,6 +119,12 @@ void predict(State& s, const RobotNavigation::Step& u, bool restConfirmed) {
     }
     const auto half = rotation((u.omega-s.bg)*float(dt*.5));
     const auto mid = (s.attitude*half).normalized();
+    if(s.lostPosition) {
+        // Keep orientation for diagnostics, but do not propagate a missing
+        // displacement into the next segment or into the DEBUG comparison.
+        s.attitude=(mid*half).normalized();
+        return;
+    }
     const auto f = mid.rotatedVector(u.force-s.ba);
     const auto a = f-QVector3D(0,0,G);
     const auto v = s.velocity + a*float(dt*.5);
@@ -126,13 +168,11 @@ void predict(State& s, const RobotNavigation::Step& u, bool restConfirmed) {
 }
 
 double RobotNavigation::heading() const {
-    if(!segmented) return (debug ? inertial : state).yaw();
-    const auto x=segment.attitude.rotatedVector(axis(reference));
-    return qRadiansToDegrees(std::atan2(double(x.y()),double(x.x())));
+    const double angle=segmented ? referenceAngle(segment.attitude,reference) : (debug ? inertial : state).yaw();
+    return std::remainder(angle+mountingDeg,360.);
 }
 double RobotNavigation::State::yaw() const {
-    const auto x = attitude.rotatedVector(axis(frontAxis));
-    return qRadiansToDegrees(std::atan2(double(x.y()),double(x.x())));
+    return referenceAngle(attitude,frontAxis);
 }
 double RobotNavigation::State::sigma() const { return std::sqrt(P[0][0]+P[1][1]); }
 void RobotNavigation::resetWindow() {
@@ -279,8 +319,28 @@ void RobotNavigation::sample(const QJsonObject& d, qint64 now) {
     meanA+=.1f*(a-meanA);
     Step input{a,w,dt,quiet>.6,alignedUs/1000,gap,initialRest,lastMotion,gap || !still};
     const bool wasPending=segment.pending;
-    const bool settled=segment.feed(a,w,dt,gap);
+    const bool wasFailed=segment.failed;
+    const auto beforeFeed=segment.attitude;
+    // The IMU segment has a bounded buffer. Reaching its limit during a
+    // continuous UWB-assisted walk must not zero the live filter's velocity.
+    const bool liveAid=!segmented && useUwb && state.aidedLeg && corrected &&
+                       canPredict(now) && now-corrected<=3000;
+    segment.segmented=segmented;
+    const bool settled=segment.feed(a,w,dt,gap,!liveAid || state.velocity.length()<.10f);
     input.parked=rate>=20 && !segment.failed && !segment.pending;
+    input.departing=rate>=20 && !wasPending && segment.pending;
+    input.settled=input.parked && settled;
+    const bool imuFailure=rate>=20 && !wasFailed && segment.failed;
+    input.invalidLeg=rate>=20 && (segment.discarded || (imuFailure && !liveAid));
+    input.cancelLeg=wasPending && input.parked && !settled && !input.invalidLeg;
+    if(input.departing) {
+        input.segmentStartYaw=referenceAngle(beforeFeed,reference);
+        input.departureUs=us;
+    }
+    // A transient bump can return to rest without producing a new segment.
+    // Require a complete new ranging round after it, without losing this stop.
+    if(wasPending && input.parked && !settled && endpointSince) endpointSince=input.ms;
+    if(input.settled) input.legDelta=segment.delta;
     if(input.parked && (wasPending || segment.recovered)) {
         inertial.attitude=segment.attitude;
         input.restUp=segment.attitude.conjugated().rotatedVector({0,0,1});
@@ -288,41 +348,143 @@ void RobotNavigation::sample(const QJsonObject& d, qint64 now) {
     }
     if(lastMotion==input.ms) stationaryUntil=0;
     predict(state,input,input.ms<=stationaryUntil || (initialRest && !movingFix));
-    predict(inertial,input,initialRest); // The comparison trajectory never sees UWB evidence.
+    if(imuFailure && !input.invalidLeg) {
+        auto independent=input;
+        independent.invalidLeg=true;
+        predict(inertial,independent,initialRest);
+        while(comparison.size()>1 && inertial.departureUs && comparisonUs.last()>=inertial.departureUs) {
+            comparison.removeLast(); comparisonUs.removeLast();
+        }
+        motionLog<<QString("纯 IMU 分段失效 key=%1，实时 UWB 继续校正，原因=%2").arg(identity,segment.status);
+    } else predict(inertial,input,initialRest);
     history.push_back({input,state});
     while(history.size()>size_t(12*rate+2) || history.front().input.ms<input.ms-replayMs-backlogMs)
         history.pop_front();
     if(!finiteState(state) || !finiteState(inertial)) { interrupt("解算异常",now); return; }
+    if(input.invalidLeg) {
+        const bool firstLoss=!lostSince;
+        lostSince=input.ms;
+        lostReason=segment.status;
+        endpointSince=endpointFixMs=pendingMs=0;
+        endpointCorrected=false;
+        needPair=true;
+        // Roll back the unconfirmed part of both polylines. A previously
+        // frozen map must not be advanced to a newer untrusted prediction.
+        if(!segmented && firstLoss) {
+            auto trim=[](auto& points,auto& stamps,qint64 from) {
+                while(points.size()>1 && from && stamps.last()>=from) {
+                    points.removeLast(); stamps.removeLast();
+                }
+            };
+            trim(track,trackUs,state.departureUs);
+            trim(comparison,comparisonUs,inertial.departureUs);
+            if(state.aidedLeg) {
+                reliable=state.legFix;
+                lastGood=corrected;
+                track<<reliable;
+                trackUs<<us;
+            } else if(source==Estimate || !useUwb) {
+                reliable=state.position;
+                if(!trackUs.isEmpty()) lastGood=input.ms-(us-trackUs.last())/1000;
+            }
+        }
+        source=Frozen;
+        motionLog<<QString("位移未采用 key=%1 原因=%2 seq=%3").arg(identity,segment.status).arg(n);
+    }
+    if(lostSince && (!input.parked || wasPending || gap || lastMotion==input.ms)) {
+        // A pair must belong to this uninterrupted stop, including the full
+        // survey interval. Do not require every raw frame to be noise-free.
+        lostSince=input.ms;
+        pendingMs=0;
+    }
+    if(segmented && (gap || input.departing || lastMotion==input.ms)) {
+        // A large offset must be confirmed by two surveys in the same stop.
+        pendingMs=0;
+        if(gap && endpointSince) endpointSince=input.ms;
+    }
+    if(settled || segment.discarded) {
+        motionLog<<QString("停车检查 key=%1 时长=%2s 振动RMS=%3m/s² 末速=%4m/s 修正量=%5m 采用=%6 积分=%7s 排除落地冲击=%8 候选=(%9,%10)m 低可信=%11")
+            .arg(identity).arg(segment.duration,0,'f',3).arg(segment.vibrationRms,0,'f',3)
+            .arg(segment.residualSpeed,0,'f',3).arg(segment.correctionMeters,0,'f',3).arg(settled && !lostSince)
+            .arg(segment.integrationSeconds,0,'f',3).arg(segment.trimImpact)
+            .arg(segment.candidate.x(),0,'f',3).arg(segment.candidate.y(),0,'f',3).arg(segment.lowConfidence);
+    }
     drain(now);
     if(stage!=Running) return;
     // Run on the same device intervals, never on UWB replay or GUI ticks.
     if(settled) {
-        segmentImu+=segment.delta;
-        if(segmented) {
+        if(!inertial.lostPosition) segmentImu+=segment.delta;
+        if(segmented && !lostSince) {
             reliable+=segment.delta;
-            // Only an already accepted fix from the final quiet window may
-            // influence this endpoint. Never add displacement to a live fix.
-            endpointCorrected=useUwb && corrected>lastGood && corrected<=input.ms &&
-                input.ms-corrected<=500 && norm(measured-reliable)<=.75;
-            if(endpointCorrected) reliable+=(measured-reliable)*.5;
+            if(segment.lowConfidence) estimatedEndpoint=estimatedImu=true;
+            endpointCorrected=false;
+            endpointSince=input.ms-500; // inside the confirmed quiet tail
             lastGood=input.ms;
-            track<<reliable; comparison<<segmentImu;
+            track<<reliable;
+            if(!inertial.lostPosition) comparison<<segmentImu;
             if(track.size()>600) track.removeFirst();
             if(comparison.size()>600) comparison.removeFirst();
+        } else if(!segmented && input.settled && !lostSince) {
+            refineTrail(track,trackUs,useUwb ? state : inertial);
+            if(!inertial.lostPosition) refineTrail(comparison,comparisonUs,inertial);
         }
+        motionLog<<QString("停车 key=%1 段=%2 航向=%3° IMU增量=(%4,%5) 实时=(%6,%7) 段内UWB=%8")
+            .arg(identity).arg(segment.count).arg(heading(),0,'f',1)
+            .arg(segment.delta.x(),0,'f',3).arg(segment.delta.y(),0,'f',3)
+            .arg(state.position.x(),0,'f',3).arg(state.position.y(),0,'f',3).arg(state.aidedLeg);
+        if(segmented) motionLog<<QString("停车累计 key=%1 段=%2 坐标=(%3,%4)m 低可信=%5")
+            .arg(identity).arg(segment.count).arg(reliable.x(),0,'f',3).arg(reliable.y(),0,'f',3)
+            .arg(estimatedEndpoint);
     }
     if(segmented && segment.failed) { interrupt(segment.status,now); return; }
     refreshPosition(now);
 }
+void RobotNavigation::refineTrail(QVector<QPointF>& points, const QVector<qint64>& stamps, const State& live) {
+    // Reconstruct only the displayed samples from this unaided leg. Use the
+    // two-endpoint integration, including turns, rather than a straight chord.
+    if(live.aidedLeg || !live.departureUs || segment.path.size()<2 || points.size()!=stamps.size()) return;
+    auto next=segment.path.cbegin()+1;
+    for(auto i=std::lower_bound(stamps.cbegin(),stamps.cend(),live.departureUs);i!=stamps.cend();++i) {
+        const double t=segment.duration-(us-*i)*1.e-6;
+        while(next!=segment.path.cend() && next->seconds<t) ++next;
+        QPointF delta=segment.delta;
+        if(next!=segment.path.cend()) {
+            const auto& prev=*(next-1);
+            const double fraction=std::clamp((t-prev.seconds)/(next->seconds-prev.seconds),0.,1.);
+            delta=prev.xy+(next->xy-prev.xy)*fraction;
+        }
+        points[i-stamps.cbegin()]=live.legOrigin+rotateXY(delta,live.legRotation);
+    }
+}
+void RobotNavigation::correctEndpoint(qint64 now) {
+    // Accept at most one independent fix in the same uninterrupted stop.
+    // The motion detector can lead segment.pending during onset confirmation.
+    // A delayed fix must not update the previous stop in that interval.
+    if(!segmented || !useUwb || !endpointSince || endpointCorrected || !imuCurrent(now) ||
+       segment.pending || segment.failed || !corrected || acceptedFirstRange<endpointSince ||
+       acceptedFirstRange<lastMotion || lastMotion==alignedUs/1000 ||
+       acceptedArrival>alignedUs/1000 || now-corrected>replayMs || acceptedResidual>.25 ||
+       norm(accepted-reliable)>.75) return;
+    reliable+=(accepted-reliable)*.5;
+    estimatedEndpoint=false;
+    track.last()=reliable;
+    endpointCorrected=true;
+    endpointFixMs=corrected;
+    lastGood=std::max(lastGood,corrected);
+    motionLog<<QString("停车纠偏 key=%1 段=%2 UWB=(%3,%4) 终点=(%5,%6) 观测年龄=%7 ms")
+        .arg(identity).arg(segment.count).arg(accepted.x(),0,'f',3).arg(accepted.y(),0,'f',3)
+        .arg(reliable.x(),0,'f',3).arg(reliable.y(),0,'f',3).arg(now-corrected);
+}
 void RobotNavigation::start(QPointF origin, double yaw, qint64 now) {
-    if(!canStart(now) || !std::isfinite(norm(origin)) || !std::isfinite(yaw)) return;
+    if(!canStart(now) || !std::isfinite(norm(origin)) || !std::isfinite(yaw) ||
+       !std::isfinite(mountingDeg) || std::abs(mountingDeg)>180) return;
     state.frontAxis=reference;
     state.position=reliable=accepted=restAnchor=origin;
     state.bg=meanW;
     state.ba=meanA-meanA.normalized()*float(G);
     state.attitude=QQuaternion::rotationTo(meanA.normalized(),{0,0,1});
-    const auto front=state.attitude.rotatedVector(axis(reference));
-    state.attitude=QQuaternion::fromAxisAndAngle(0,0,1,yaw-qRadiansToDegrees(std::atan2(double(front.y()),double(front.x()))))*state.attitude;
+    const double referenceYaw=yaw-mountingDeg;
+    state.attitude=(QQuaternion::fromAxisAndAngle(0,0,1,referenceYaw-state.yaw())*state.attitude).normalized();
     constexpr double prior[]={.09,.0025,.0004,.01,.000025};
     for(int i=0;i<15;++i) state.P[i][i]=prior[i/3];
     state.P[8][8]=.03;
@@ -335,6 +497,7 @@ void RobotNavigation::start(QPointF origin, double yaw, qint64 now) {
     stationaryUntil=now+1000; // The starting pose was explicitly confirmed at rest.
     history.push_back({Step{{},{},0,false,now},state});
     track<<origin; comparison<<origin;
+    trackUs<<us; comparisonUs<<us;
 }
 void RobotNavigation::setExpectedPeriodMs(qint64 period, int strategy) {
     period=std::clamp<qint64>(period,250,86400000);
@@ -376,7 +539,8 @@ qint64 RobotNavigation::observationWindow(qint64 ms, bool scheduled) {
     }
     return expected+std::clamp<qint64>(expected/3,100,2000);
 }
-void RobotNavigation::observe(QPointF xy, double residual, qint64 ms, qint64 now, bool scheduled) {
+void RobotNavigation::observe(QPointF xy, double residual, qint64 ms, qint64 now, bool scheduled,
+                              qint64 firstRangeMs) {
     if(!useUwb || !active() || !online || otaBusy || ms<=lastObs || ms<started || ms>now || now-ms>(scheduled ? replayMs : 5000) ||
        !std::isfinite(norm(xy)) || residual<0 || !std::isfinite(residual*residual)) return;
     if(stage==Interrupted) {
@@ -384,7 +548,7 @@ void RobotNavigation::observe(QPointF xy, double residual, qint64 ms, qint64 now
         measured=xy; measuredMs=lastObs=ms;
     } else {
         if(!waiting.empty() && ms<=waiting.back().ms) return;
-        waiting.push_back({xy,residual,ms,now,scheduled});
+        waiting.push_back({xy,residual,ms,now,scheduled,firstRangeMs ? std::min(firstRangeMs,ms) : ms});
         drain(now);
     }
     refreshPosition(now);
@@ -396,8 +560,15 @@ void RobotNavigation::drain(qint64 now) {
            now-obs.ms>(obs.scheduled ? replayMs : 5000) || now-obs.arrival>backlogMs) {
             lastScheduled=0;
             reason="UWB 超出可回放时间";
-        } else if(obs.ms>history.back().input.ms) {
+        } else if(obs.ms>history.back().input.ms ||
+                  ((lostSince || (segmented && estimatedEndpoint)) && obs.arrival>history.back().input.ms)) {
             return;
+        } else if(lostSince && now-obs.ms>3000) {
+            reason="恢复位置的 UWB 观测已过期";
+        } else if(segmented && estimatedEndpoint && norm(obs.xy-reliable)>.75 &&
+                  (now-obs.ms>3000 || !imuCurrent(now))) {
+            pendingMs=0;
+            reason="等待停稳后的新观测";
         } else {
             apply(obs);
             if(!finiteState(state)) { interrupt("UWB 校正异常",now); return; }
@@ -416,6 +587,15 @@ void RobotNavigation::apply(const Observation& obs) {
     auto it=history.end()-1;
     while(it!=history.begin() && it->input.ms>ms) --it;
     auto& s=it->after;
+    // Keep walking on the estimate, but retain the previous independent-pair
+    // recovery for offsets too large for a single half-step correction.
+    const bool reanchor=segmented && estimatedEndpoint && !endpointCorrected && endpointSince &&
+                        norm(xy-reliable)>.75;
+    const bool recovering=lostSince!=0 || reanchor;
+    const auto boundary=reanchor ? std::max(endpointSince,lastMotion) : lostSince;
+    if(pendingReanchor!=reanchor) pendingMs=0;
+    if(recovering && (obs.firstRangeMs<=boundary || obs.residual>.25 ||
+                      !it->input.parked || segment.pending || segment.failed)) return;
     const double r=.0625+obs.residual*obs.residual;
     const QPointF delta=xy-s.position;
     const double gate=std::clamp(3*std::sqrt(2*r+s.sigma()*s.sigma()),1.25,corrected ? 4. : 2.);
@@ -425,22 +605,25 @@ void RobotNavigation::apply(const Observation& obs) {
     const bool slowRound=obs.scheduled && age<=slowPairMs && obs.residual<=.25;
     const bool closeReturn=predictionMs>0 && age>=0 && norm(delta)<=.40 &&
                            ((!expired && s.sigma()<3) || (slowRound && predictionMs>=10000));
-    const bool rebuild=(needPair && !closeReturn) || jump;
+    const bool rebuild=recovering || (needPair && !closeReturn) || jump;
     if(rebuild) {
         const auto interval=ms-pendingMs;
         // After inertial divergence, two independent high quality stationary
         // fixes can agree even when their innovations have nothing in common.
         const qint64 pairWindow=obs.scheduled ? std::max(window,slowPairMs) : window;
-        const bool nearRest=norm(xy-pending)<=.25 && it->input.quiet &&
+        const bool nearRest=norm(xy-pending)<=.25 && (recovering || it->input.quiet) &&
                             it->input.lastMotion<=pendingMs &&
                             obs.residual<=.25 && pendingResidual<=.25;
         const bool lost=expired || s.sigma()>=3;
+        const bool consistent=(norm(delta-pendingDelta)<=1.5 || (lost && nearRest)) &&
+                              norm(xy-pending)<=.5+4.*interval/1000.;
         const bool paired=pendingMs && interval<=pairWindow && interval>=100 &&
-            (norm(delta-pendingDelta)<=1.5 || (lost && nearRest)) &&
-            norm(xy-pending)<=.5+4.*interval/1000.;
+            (recovering ? nearRest && pendingMs>boundary && obs.firstRangeMs>pendingMs : consistent);
         if(!paired) {
             const bool tooSlow=pendingMs && interval>pairWindow;
             pending=xy; pendingDelta=delta; pendingMs=ms; pendingResidual=obs.residual;
+            pendingReanchor=reanchor;
+            if(recovering) return;
             if(jump) {
                 reason="UWB 偏差过大，等待独立观测确认";
             } else {
@@ -463,11 +646,28 @@ void RobotNavigation::apply(const Observation& obs) {
             for(int j=0;j<15;++j) s.P[i][j]=s.P[j][i]=0;
             s.P[i][i]=i<3 ? r : (nearRest ? .0025 : std::max(.01,vVariance));
         }
-        recoveryLog=diagnostic("连续 UWB 已重建位置和速度",seq,us,obs.arrival);
+        if(recovering) {
+            s.lostPosition=false;
+            lostSince=0;
+            lostReason.clear();
+            if(reanchor) {
+                reliable=xy;
+                track.last()=xy;
+                estimatedEndpoint=false;
+                endpointCorrected=true;
+                lastGood=endpointFixMs=ms;
+                motionLog<<QString("停车纠偏 key=%1 段=%2 两轮确认终点=(%3,%4)m")
+                    .arg(identity).arg(segment.count).arg(xy.x(),0,'f',3).arg(xy.y(),0,'f',3);
+            }
+            recoveryLog=diagnostic("停稳后两次 UWB 确认，已恢复位置",seq,us,obs.arrival);
+        } else recoveryLog=diagnostic("连续 UWB 已重建位置和速度",seq,us,obs.arrival);
     } else {
         update(s,0,delta.x(),r);
         update(s,1,xy.y()-s.position.y(),r);
     }
+    s.aidedLeg=true;
+    s.legFix=xy;
+    if(it->input.parked) s.velocity={};
     // The second observation can veto zero-velocity updates in the replayed tail.
     const auto previousMs=rebuild ? pendingMs : (corrected ? corrected : started);
     const auto previous=rebuild ? pending : accepted;
@@ -485,6 +685,9 @@ void RobotNavigation::apply(const Observation& obs) {
     }
     state=history.back().after;
     accepted=measured=xy;
+    acceptedFirstRange=obs.firstRangeMs;
+    acceptedArrival=obs.arrival;
+    acceptedResidual=obs.residual;
     corrected=measuredMs=ms;
     pendingMs=0; needPair=false; reason.clear();
 }
@@ -494,15 +697,18 @@ bool RobotNavigation::imuCurrent(qint64 now) const {
 }
 bool RobotNavigation::canPredict(qint64 now) const {
     const qint64 age=now-(corrected ? corrected : started);
-    return imuCurrent(now) && state.sigma()<3 && age>=0 && age<=predictionMs && predictionMs>0;
+    return !lostSince && imuCurrent(now) && state.sigma()<3 && age>=0 && age<=predictionMs && predictionMs>0;
 }
 bool RobotNavigation::trusted(qint64 now) const {
+    if(lostSince && stage==Running) return false;
     if(segmented || !useUwb) return imuCurrent(now) && source==Estimate;
     if(source==Uwb) return active() && online && !otaBusy && now>=measuredMs && now-measuredMs<=3000;
     return source==Estimate && canPredict(now);
 }
 void RobotNavigation::refreshPosition(qint64 now) {
+    if(lostSince && stage==Running) { source=Frozen; return; }
     if(segmented || !useUwb) {
+        if(segmented) correctEndpoint(now);
         if(!segmented && imuCurrent(now)) { reliable=inertial.position; lastGood=alignedUs/1000; }
         source=imuCurrent(now)?Estimate:Frozen;
         return;
@@ -530,20 +736,31 @@ void RobotNavigation::tick(qint64 now) {
     refreshPosition(now);
     if(!segmented && now-lastTrack>=100) {
         lastTrack=now;
-        if(trusted(now)) track<<reliable;
-        if(imuCurrent(now)) comparison<<inertial.position;
-        if(track.size()>600) track.removeFirst();
-        if(comparison.size()>600) comparison.removeFirst();
+        if(trusted(now)) { track<<reliable; trackUs<<us; }
+        if(imuCurrent(now) && !inertial.lostPosition) { comparison<<inertial.position; comparisonUs<<us; }
+        if(track.size()>600) { track.removeFirst(); trackUs.removeFirst(); }
+        if(comparison.size()>600) { comparison.removeFirst(); comparisonUs.removeFirst(); }
     }
 }
 QString RobotNavigation::status(qint64 now) const {
     if(!active()) return reason;
+    if(stage==Running && lostSince) {
+        return lostReason+(useUwb && !debug ? QString(" · 保留旧点，停稳等待两次有效 UWB") :
+                                                  QString(" · 保留旧点，请重新确认起点并标定"));
+    }
+    if(stage==Running && debug && inertial.lostPosition)
+        return QString("DEBUG · 纯 IMU 位移缺失，保留旧点，请重新标定");
     if(segmented) {
         const QString mode=debug?"DEBUG 分段 IMU":!useUwb?"分段 IMU":endpointCorrected?"分段 · 已融合 UWB":"分段 · 本点未校正";
         const QString phase=stage==Interrupted?reason+" · 需重新标定":
             !imuCurrent(now)?QString("等待 IMU 补齐"):segment.status;
-        return QString("%1 · %2 · %3 s · 已完成 %4 段 · 上次 %5 m")
-            .arg(mode,phase).arg(segment.elapsed,0,'f',2).arg(segment.count).arg(norm(segment.delta),0,'f',3);
+        QString text=mode+" · "+phase;
+        if(segment.pending) text+=QString(" · %1 s").arg(segment.elapsed,0,'f',2);
+        if(showingEstimate()) text+="\nIMU 估算（低可信，已累计）";
+        if(segment.count) text+=QString("\n第 %1 段 IMU  ΔX %2  ΔY %3 m · %4 m")
+            .arg(segment.count).arg(segment.delta.x(),0,'f',3).arg(segment.delta.y(),0,'f',3)
+            .arg(norm(segment.delta),0,'f',3);
+        return text;
     }
     if(!useUwb && !debug) return fresh(now)?"实时纯 IMU · 无 UWB 纠偏":"实时纯 IMU · 数据中断或积压";
     if(debug) return fresh(now)?"DEBUG · 纯 IMU · 忽略可信度":"DEBUG · IMU 中断，保留末次惯性位置";
@@ -566,6 +783,7 @@ QString RobotNavigation::status(qint64 now) const {
 
 QStringList RobotNavigation::takeDiagnostics() {
     QStringList lines;
+    lines.swap(motionLog);
     if(firstFault!=lastFaultLog) {
         lastFaultLog=firstFault;
         if(!firstFault.isEmpty()) lines<<firstFault;

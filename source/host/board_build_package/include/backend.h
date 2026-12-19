@@ -408,6 +408,7 @@ private:
     size_t sample_count{0};
     size_t received_sample_count{0};
     double average_meters{0.0};
+    double query_meters{-1.0}; // Negative for legacy profiles indexed by reference distance.
     double actual_meters{0.0};
     double offset_meters{0.0};
     double min_meters{0.0};
@@ -416,7 +417,9 @@ private:
   };
   static std::string make_uwb_calibration_key(int channel, double coord_meters);
   void load_uwb_calibration_cache();
-  void save_uwb_calibration_cache(const simple_json::Value* append_history_item = nullptr);
+  void save_uwb_calibration_cache(const simple_json::Value* append_history_item = nullptr,
+                                  const std::map<std::string,UwbCalibrationEntry>* staged = nullptr);
+  void apply_distance_profile(SOCKET, const std::string&, const simple_json::Value&);
   bool uwb_calibration_mode_active_now();
   void clear_uwb_calibration_mode(const std::string& reason);
   bool apply_uwb_calibration(uint8_t channel,

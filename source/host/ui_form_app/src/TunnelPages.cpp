@@ -16,6 +16,7 @@
 #include <QSpinBox>
 #include <QSplitter>
 #include "qcustomplot.h"
+#include "TunnelMapZoom.h"
 #include "UwbView.h"
 #include <QScreen>
 #include <QScrollArea>
@@ -101,6 +102,7 @@ struct RoundEstimate {
   qint64 receivedMeanMs = 0;
   int usedCount = 0;
   int timedCount = 0;
+  qint64 firstRangeMs = 0;
 };
 
 QString roundResultsText(const QJsonArray& results)
@@ -196,31 +198,6 @@ void AppWindow::initializeTunnelPages()
   const auto gridTicker = QSharedPointer<TunnelGridTicker>::create(tunnelPlot_);
   tunnelPlot_->xAxis->setTicker(gridTicker);
   tunnelPlot_->yAxis->setTicker(gridTicker);
-  // Keep the requested extents separate from the extra space added for the
-  // window shape, so resizing back and forth never accumulates padding.
-  connect(tunnelPlot_, &QCustomPlot::afterLayout, tunnelPlot_,
-          [plot = tunnelPlot_, requested = QSizeF(), applied = QSizeF()]() mutable {
-    const QSize pixels = plot->axisRect()->rect().size();
-    if (pixels.isEmpty()) return;
-    auto* x = plot->xAxis;
-    auto* y = plot->yAxis;
-    const QSizeF spans(x->range().size(), y->range().size());
-    if (!qFuzzyCompare(spans.width(), applied.width()) ||
-        !qFuzzyCompare(spans.height(), applied.height()))
-      requested = spans;
-
-    const double metresPerPixel = std::max(requested.width() / pixels.width(),
-                                           requested.height() / pixels.height());
-    const QSizeF target(pixels.width() * metresPerPixel, pixels.height() * metresPerPixel);
-    if (!qFuzzyCompare(spans.width(), target.width()) ||
-        !qFuzzyCompare(spans.height(), target.height())) {
-      x->setRange(x->range().center(), target.width(), Qt::AlignCenter);
-      y->setRange(y->range().center(), target.height(), Qt::AlignCenter);
-      // Ticks were prepared using the old ranges earlier in this layout pass.
-      plot->axisRect()->update(QCPLayoutElement::upPreparation);
-    }
-    applied = QSizeF(x->range().size(), y->range().size());
-  });
   tunnelPlot_->setInteractions(QCP::iRangeDrag | QCP::iRangeZoom);
   tunnelPlot_->xAxis->setLabel(QStringLiteral("横向 X（m）"));
   tunnelPlot_->yAxis->setLabel(QStringLiteral("隧道纵向 Y（m）"));
@@ -402,7 +379,7 @@ void AppWindow::initializeTunnelPages()
   auto* calibrationLayout = new QVBoxLayout(calibration);
   ui_.choose_uuid->hide();
   ui_.Calibration_mode->hide();
-  calibrationLayout->addWidget(new QLabel(tr("距离标定 · A、B 仅指定测距设备。后端按通道和实际间距更新补偿，同通道所有设备共享。"),calibration));
+  calibrationLayout->addWidget(new QLabel(tr("距离标定 · 在线初始基站按 XYZ 坐标自动配对。同一通道共享补偿，保存后生效。"),calibration));
   ui_.sys_status_texts_6->setMaximumHeight(92);
   calibrationLayout->addWidget(ui_.sys_status_texts_6, 1);
   tunnelTabs_->addTab(calibration, QStringLiteral("标定"));
@@ -1977,7 +1954,7 @@ void AppWindow::renderTunnelMap(bool fit)
       if(nav!=navigation_.cend() && nav->active() && !tunnelConflictingKeys_.contains(label)) {
         const auto& samples=nav->debug?nav->comparison:nav->track;
         const auto pos=nav->displayed();
-        const QColor color(nav->debug?"#d97706":"#138466");
+        const QColor color(nav->debug || nav->showingEstimate()?"#d97706":"#138466");
         auto* path=new QCPCurve(tunnelPlot_->xAxis,tunnelPlot_->yAxis);
         path->removeFromLegend(); path->setPen(QPen(color,2));
         int index=0;
@@ -2068,13 +2045,9 @@ void AppWindow::renderTunnelMap(bool fit)
     if (!current && (tunnelMapLayers_ & layer)) graph->setName(graph->name()+tr("（暂无结果）"));
     else graph->removeFromLegend();
   }
-  if ((fit || !tunnelMapFitted_) && points > 0) {
-    tunnelPlot_->rescaleAxes();
-    if (tunnelPlot_->xAxis->range().size() < 2) tunnelPlot_->xAxis->setRange(tunnelPlot_->xAxis->range().center(), 2, Qt::AlignCenter);
-    if (tunnelPlot_->yAxis->range().size() < 2) tunnelPlot_->yAxis->setRange(tunnelPlot_->yAxis->range().center(), 2, Qt::AlignCenter);
-    tunnelPlot_->xAxis->scaleRange(1.25);
-    tunnelPlot_->yAxis->scaleRange(1.25);
-    tunnelMapFitted_ = true;
+  if (fit || (!tunnelMapFitted_ && points > 0)) {
+    tunnelMapZoom_->fit();
+    tunnelMapFitted_ = points > 0;
   }
   // An existing wall can depend on an earlier survey.
   const auto section=remeasureMap_ ? tunnel_geometry::Section{} : tunnelRouteState().current;
@@ -2571,6 +2544,7 @@ void AppWindow::measureTunnelTarget(const QString& uuid, bool advancing, const Q
     QStringList used;
     const qint64 roundEnd = navigationNow();
     qint64 receivedOffsetSum = 0;
+    qint64 firstRangeMs = roundEnd;
     int timedCount = 0;
     for (const auto& pair : schedule) {
       const QString key = referenceByGroup.value(pair.group);
@@ -2602,6 +2576,7 @@ void AppWindow::measureTunnelTarget(const QString& uuid, bool advancing, const Q
       ranges.push_back({info.position, dz, distance});
       if (inRound) {
         receivedOffsetSum += receivedMs-roundStart;
+        firstRangeMs = std::min(firstRangeMs,receivedMs);
         ++timedCount;
       }
       if (advancing) roundObservations.append(QJsonObject{{"station",key},{"round",round+1},
@@ -2618,7 +2593,8 @@ void AppWindow::measureTunnelTarget(const QString& uuid, bool advancing, const Q
     if (solved && (!best.number || residual < best.rmse)) {
       const qint64 receivedMean = timedCount && timedCount==ranges.size()
           ? roundStart + receivedOffsetSum/timedCount : 0;
-      best = {round+1, position, residual, receivedMean, int(ranges.size()), timedCount};
+      best = {round+1, position, residual, receivedMean, int(ranges.size()), timedCount,
+              receivedMean ? firstRangeMs : roundStart};
     }
     if (advancing) {
       QJsonObject result{{"round",round+1},{"pass",passed},{"reference_count",ranges.size()}};
@@ -2794,12 +2770,12 @@ void AppWindow::measureTunnelTarget(const QString& uuid, bool advancing, const Q
           const bool timed = best.receivedMeanMs>=rangingStart && best.receivedMeanMs<=finished;
           const auto observationMs = timed ? best.receivedMeanMs : rangingStart + (finished-rangingStart)/2;
           const auto previousCorrection = nav->corrected;
-          nav->observe(fix.position, fix.residual, observationMs, finished, realtime);
+          nav->observe(fix.position, fix.residual, observationMs, finished, realtime, best.firstRangeMs);
           if (uwbViewDebugEnabled_) {
             tracePosition("navigation_observation", {
                 {"round",best.number},{"target",uuid},{"used_stations",best.usedCount},
                 {"timed_stations",best.timedCount},{"time_source",timed ? "mean_ui_receive" : "ranging_midpoint"},
-                {"observation_ms",observationMs},{"age_ms",finished-observationMs},
+                {"observation_ms",observationMs},{"first_range_ms",best.firstRangeMs},{"age_ms",finished-observationMs},
                 {"x_m",fix.position.x()},{"y_m",fix.position.y()},{"rmse_m",fix.residual},
                 {"corrected_now",nav->corrected==observationMs && nav->corrected!=previousCorrection},
                 {"candidate",nav->pendingMs==observationMs},{"last_correction_ms",nav->corrected},

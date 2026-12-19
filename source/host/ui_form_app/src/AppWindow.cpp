@@ -16049,6 +16049,7 @@ void AppWindow::processPendingSocketMessages(){
       if(responseId=="scope-"+projectEpoch_){
         auto result=o["result"].toObject();projectReady_=o["status"].toString()=="ok" && result["epoch"].toString()==projectEpoch_;
         setProperty("workspaceCalibrationVersion",QVariant());
+        appliedCalibration_=projectReady_ ? result["snapshot"].toObject()["entries"].toArray() : QJsonArray{};
         if(projectReady_ && !projectRoot_.isEmpty())projectReady_=storeCalibrationSnapshot(this,workRoot(),result["snapshot"].toObject());
         if(projectTable_){refreshTunnelDevices();updateProjectPanel();}
         continue;

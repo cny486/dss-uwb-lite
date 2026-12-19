@@ -54,6 +54,7 @@ class QWidget;
 class IUwbApp;
 class UwbView;
 class ProjectDebugLog;
+class TunnelMapZoom;
 class SystemFilePlotHostPage;
 class DeviceSettingsPanel;
 
@@ -483,6 +484,7 @@ private:
   QHash<QString, TunnelCommandTarget> tunnelPendingCommandRows_; // request ID -> target snapshot
   QStringList tunnelCommandResults_;
   QCustomPlot* tunnelPlot_ = nullptr;
+  TunnelMapZoom* tunnelMapZoom_ = nullptr;
   bool fusionSampling_ = false;
   bool fusionRowsRunning_ = false;
   int fusionChannel_ = 4;
@@ -490,7 +492,9 @@ private:
   QJsonObject fusionReply_;
   QEventLoop* fusionReplyLoop_ = nullptr;
   void installDistanceRows(QWidget* page);
-  bool measureFusionPair(const QString&,const QString&,double,double&,QString&);
+  bool measureFusionPair(const QString&,const QString&,int,QJsonArray&,QString&,bool&);
+  bool calibrationRequest(const QString&,const QJsonObject&);
+  QJsonArray appliedCalibration_;
   QWidget* makeFusionScan();
   QString projectRoot_, projectId_, projectEpoch_;
   QSet<QString> projectMembers_;

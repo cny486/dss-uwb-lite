@@ -154,7 +154,7 @@ void AppWindow::installFusionMeasure(QWidget* calibration, QWidget* control)
       }
       UwbAutoRunReport report;
       runAutoUwbRanging({snapshot.value(key), snapshot.value(target)}, 4, false, false, false,
-                        schedule, title, 4, &report, [&](int, const QString& message) {
+                        schedule, title, check ? fusionChannel_ : 4, &report, [&](int, const QString& message) {
         progress.setLabelText(pair + QStringLiteral("\n") + message);
       });
       const double distance = report.rangesByGroup.value(schedule.front().group, -1.0);

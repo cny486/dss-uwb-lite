@@ -1,19 +1,39 @@
-# 机器狗 UWB 与 IMU 融合定位优化版
+# 机器狗 UWB 与 IMU 融合定位使用说明
 
-2026-12-16 · `speedup-imu` · 基于 `imu` 提交 `c3a767d`
+1217 工程 · [Fusion 09 连续停车与回放](../source/ai-memory/verification/IMU-012.md) · [安装角与停车纠偏](../source/ai-memory/verification/IMU-006.md)
 
-本分支保存 speedup 优化版的 Windows 上位机、后端、配套固件源码和测试。适用于一台装有 IMU 的机器狗标签配合普通 UWB 基站。机器狗行走由操作员控制，联调时不要用待验位置控制运动。
+本次交付一套 Windows 上位机和后端，适用于一台装有 IMU 的机器狗标签配合普通 UWB 基站。设备已能正常上传 IMU 时，无需为本次修改重刷固件。由操作员控制机器狗，联调时不要用待验位置控制运动。
 
-**模块 ID 的适配固件仍待硬件工程师交付。** 目前仅有硬件方反馈，尚未用新版固件验证模块识别、数据连续性和定位精度。下列回放结果不能作为实机验收结论。
+**先确认实际安装方向。** 箭头代表狗头航向，轨迹来自传感器测到的位移和可用的 UWB 位置。静止标定可以估计重力方向和零偏，无法识别狗头。箭头正确也可能出现侧偏。先核对轴向，再用已知距离测试，避免根据一次轨迹偏差直接填写 90° 安装偏角。
 
 ## 1. 启动与现场操作
 
-1. 先启动 `build-mingw/bin/backend/backend.exe`，再启动 `build-mingw/bin/ui/ui_form_app.exe`。使用同一套程序，检查设备在线、身份无冲突、角色为机器狗。初次联调建议保持 100 Hz 和标准测距。
-2. 核对至少三台在线且不共线的参考站坐标和标签高度。先用 UWB 单次定位核对起点，记录静止时的坐标波动。只有一台标签、没有基站时，可以测试采集、标定和相对转向，无法验证 UWB 纠偏。
+1. 关闭其他版本后，双击 Start-UWB.cmd（交付目录内的 `output/Start-UWB.cmd`）。正常使用本机模式时启动器会先启动后端，关闭窗口后会退出本次启动的后端。若提示仅本机可用，检查「设置」中的本机设备监听 IPv4 与网卡地址，保存后重启。使用外部后端时启动器只启动 UI。
+2. 打开原现场工程，确认工程已同步、设备在线、身份无冲突、角色为机器狗。在设备页设为 200 Hz，先用标准测距。核对基站编号与位置、天线高度、当前通道的距离补偿。工程补偿快照与后端默认缓存分开保存。用至少三台不共线参考站检查纯 UWB 静止时的坐标波动。只有标签时可用已知起点试纯 IMU，无法验证 UWB 纠偏。
 3. 打开「IMU 标定」。点击「使用当前有效 UWB 位置」取最近不足 3 秒的有效位置。实时定位已开启时可以等待下一次有效结果，取到一次后自动结束等待。也可手填标签中心的已知坐标，单位为米。
-4. 在高级设置中选择实际朝向狗头的前向参考轴。航向以地图 +X 为 0°，逆时针为正。若 X 表示隧道宽度、Y 表示长度，所选参考轴与狗头都朝 +Y 时填 90°。自动选轴只选择水平参考，无法识别狗头。静止标定期间避免移动或缓慢转动。
-5. 点击「开始 / 重新静止标定」，持续静止 5 秒。通过后保持不动，核对起点与航向，勾选「已确认起点和参考轴的地图航向」，点击「开始融合定位」。按钮仍为灰色时检查是否仍在等待取点、IMU 回执或最新样本。
-6. 启动后保持实时定位，关闭纯 IMU DEBUG。沿 +Y 走 5 米，停 15 秒，再原路返回。正常移动不用重复点击融合。若启动前已挪动机器狗，重新确认起点后再标定。
+4. 选择「实时定位」，勾选「启用 UWB 纠偏」，关闭纯 IMU DEBUG。狗头航向以地图 +X 为 0°，逆时针为正。X 为隧道宽度、Y 为长度且狗头朝 +Y 时，填 **90°**。
+5. 展开「高级」，先选实物上确认过的 IMU 前向参考轴，再填安装偏角。俯视从参考轴的水平投影转到狗头，逆时针为正，顺时针为负，同向填 **0°**。例如参考轴指向狗的右侧时填 +90°，指向左侧时填 −90°。更换轴会将偏角清零。实际轴向未知时，核对板上芯片坐标和固件上报轴，勿用地图 +Y 直接推断芯片 +Y。
+6. 点击「② 开始 / 重新静止标定（5 秒）」。通过后保持静止，核对起点、轴向与偏角，勾选确认，点击「③ 开始定位」。按钮为灰色时检查取点、IMU 回执和最新样本。若改前向参考轴，先取消标定再修改。启动前挪动了机器狗时重新取起点和标定。
+7. 取场地内两处相距 1 m、X 相同的标记，以标签中心为准。从起点保持狗头方向沿 +Y 移至终点，停稳约 2 秒，等一轮完整测距。记录起止坐标、校正时间，预期 ΔX 接近 0、ΔY 接近 +1 m。保持朝向倒退回起点，再单独测试侧移。正常走停无需重复点击开始。场地受限时缩短距离并记录实测长度。
+
+### 只有一台装 IMU 的标签时
+
+1. 以这次抬边测试确认过的安装为例，带竖直小板的那条边作为狗头，朝隧道 +Y。水平放稳后应显示朝上轴 **+X**。前向参考轴手选 **+Z**，安装偏角 **0°**，狗头航向 **90°**。换板、翻面或重新装配后需再确认。芯片 +Z 在这里是水平前向，软件把三轴旋转到地图坐标系后扣除重力，再计算水平位移。
+2. 没有基站时，设 **200 Hz**，选「分段定位（静止更新）」，关闭「启用 UWB 纠偏」和纯 IMU DEBUG。起点可填相对坐标 (0, 0)。先固定在硬托板上，静止标定 5 秒，确认参数并启动，等 2 秒。
+3. 用卷尺标出 20 cm 或更长的已知距离。以标签中心对线，保持方向和高度，平稳地加速、减速并停住至少 2 秒。先测前进，再测倒退和横移。记录实际距离、停车增量、累计坐标及低可信提示。不要让板子在粗糙桌面上摩擦或撞到挡块。
+4. 再用相同的起止标记做手持对照。抬起、手腕倾斜和落下的冲击都会影响结果。手持时让托板保持水平，两端放稳，勿捏天线。单机只能检验惯性位移和方向，融合效果需另接已知位置的基站。
+5. 如果显示「本段位移不可信」，旧点已失效。单机时点「停止定位（保留 IMU 上传）」，把标签放回已知起点，确认坐标、航向后重新标定。已启用 UWB 且显示「停稳等待两次有效 UWB」时，保持静止并等待两轮一致的新测距，查看校正时间。恢复后纯 IMU 对照仍需重新标定。若显示「需重新标定」，按中断提示处理。
+
+Fusion 09 在「分段定位（静止更新）」中先显示每次停车的 IMU 位移和累计坐标。出现「IMU 估算（低可信，已累计）」时可以继续下一段，不必重新标定。强振动、末速偏高或停车修正量过大可能让误差逐段累积。运动中仍显示上次停车点。连续移动时需要查看预测位置，请在 IMU 标定窗口选「实时定位」。
+
+勾选「启用 UWB 纠偏」后，停稳等待完整测距。若没有合格观测，下一段继续使用当前估算。普通纠偏要求残差不超过 0.25 m，位置差不超过 0.75 m，向实测点修正一半。低可信累计点偏差更大时，等待同一次停车内两轮独立、新鲜且一致的合格结果，再以第二轮位置更新终点。地图显示「分段 · 已融合 UWB」后，下一段从纠偏后的点开始。纯 IMU 对照始终独立累计。用同一静止期的距离核对几何关系，移动途中轮询不同基站可能对应不同位置。
+
+### 现场区分偏移来源
+
+- 先比较起终点的纯 UWB 坐标与卷尺结果。若纯 UWB 已偏，先检查基站编号、坐标、天线高度、遮挡和补偿。
+- 多次走同一条直线，若纯 IMU 对照稳定偏向同一侧，优先查轴向与安装偏角。偏移随搬动姿态或时间明显变化时，保留原始 IMU、测距记录及起止点真值，再核对振动、停稳判定和测距时刻。
+- 对比移动中、停车后和 UWB 纠偏后三组位置。实时模式在确认停稳后可重算本段未获 UWB 校正的轨迹。分段模式只在停稳时提交位移，若启用了 UWB，停稳后等完整合格测距轮，再看「分段 · 已融合 UWB」。每个停车点最多执行一次终点纠偏。
+- 日志位于 `bin/logs/ui/` 的本次会话内，查看操作记录中的 `[IMU] 启动`、`停车检查`、`位移未采用`、`停车` 和 `停车纠偏`。停车检查会记录时长、振动、末速、修正量及是否采用。保留现场实测方向、距离和时刻，便于对照原始通信。
 
 ### 如何判断融合是否工作
 
@@ -28,7 +48,7 @@
 | 位置过期 · 保留末次位置 | 地图保留最后可信点。记录超时、IMU 等待或不确定度提示，不能把该点当作当前位置 |
 | 需重新标定 | 检查设备重启、连接切换、采样断流和饱和情况。设备稳定后重新核对位置、航向并静止标定 |
 
-## 2. 相对原版的变化
+## 2. 融合与时序
 
 | 部分 | 优化版行为 | 代码 |
 | --- | --- | --- |
@@ -38,11 +58,11 @@
 | 可信推算 | 从起点或上次校正的观测时刻计时。`Navigation/predictionMs` 默认 10000 ms，可设 0～10000，0 关闭推算。水平不确定度达到 3 米时也会暂停可信推算。回放旧观测不会把它标为刚刚测得 | [NavigationDialog.cpp](../source/host/ui_form_app/src/NavigationDialog.cpp) |
 | OTA | 区分传输、尾包确认和烧录。尾包未确认时允许超时释放，迟到回执不能影响新任务。实板烧录需另行验收 | [ota.cpp](../source/host/board_build_package/src/ota.cpp) |
 
-保留 speedup 的弯道定位、自动选站、重新推进、工程调试、仿真及标准和快速测距。扫码处理文件 `FusionScan.inc` 和 `FusionScanInput.inc` 沿用原实现。测距协议见[测距联调](../source/RANGING.md)，IMU 报文布局见[原版说明第 2 节](IMU融合定位功能与算法说明.md)。本分支的时限与恢复行为以上表和实际源码为准。
+弯道定位、自动选站、重新推进、工程调试、仿真及标准和快速测距沿用 1217 工程实现。扫码处理文件 `FusionScan.inc` 和 `FusionScanInput.inc` 未修改。测距协议见[测距联调](../source/RANGING.md)，IMU 报文布局见[原版说明第 2 节](IMU融合定位功能与算法说明.md)。
 
 ## 3. 模块 ID 与新版固件联调
 
-当前[采集代码](../source/firmware/main/imu.c)在 I²C 地址 `0x68` 和 `0x69` 探测，接受的 `WHO_AM_I` 值为 `0x68` 和 `0x70`。总线地址、芯片识别值和 UWB 设备编号各有含义。先请硬件方明确此次反馈涉及哪种 ID，保留芯片型号、实读值、固件版本及启动日志。
+1217 的[采集代码](../source/firmware/main/imu.c)在 I²C 地址 `0x68` 和 `0x69` 探测，读取并记录 `WHO_AM_I`，继续核对配置寄存器回读值。实际板载固件及量程需单独核实。本次上位机更新没有改变识别逻辑。
 
 [固件配置](../source/firmware/main/Kconfig.projbuild)中的 `DSS_IMU_FIFO` 默认关闭，当前仅对已确认的 `0x68` 路径启用 FIFO。中断引脚 `DSS_IMU_INT_GPIO` 默认 -1。核实芯片规格、量程、采样周期和实际接线后再决定是否启用。收到新固件源码时应逐项核对上述两个文件，避免覆盖硬件方的新适配。
 
@@ -60,16 +80,20 @@
 ```powershell
 $qt = 'D:/Qt/6.9.1/mingw_64'
 $env:Path = "D:/Qt/Tools/mingw1310_64/bin;$qt/bin;$env:Path"
-$out = "$($PWD.Path)/build-mingw/bin"
-cmake -S source/host/board_build_package -B build-mingw/backend-project-debug -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=Release "-DBACKEND_OUTPUT_DIR:PATH=$out/backend"
-cmake --build build-mingw/backend-project-debug --parallel 4
-cmake -S source/host/ui_form_app -B build-mingw/ui-project-debug -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON "-DCMAKE_PREFIX_PATH=$qt" "-DUI_OUTPUT_BIN_ROOT:PATH=$out"
-cmake --build build-mingw/ui-project-debug --parallel 4
-ctest --test-dir build-mingw/ui-project-debug --output-on-failure
-& "$qt/bin/windeployqt.exe" --release --compiler-runtime "$out/ui/ui_form_app.exe"
+$uiBuild = 'build/uwb_station_lite_ui'
+$backendBuild = 'build/uwb_station_lite_backend'
+cmake -S source/host/board_build_package -B $backendBuild -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=Release "-DBACKEND_OUTPUT_DIR:PATH=$($PWD.Path)/$backendBuild/bin/backend"
+cmake --build $backendBuild --parallel 4
+cmake -S source/host/ui_form_app -B $uiBuild -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON "-DCMAKE_PREFIX_PATH=$qt" "-DUI_OUTPUT_BIN_ROOT:PATH=$($PWD.Path)/$uiBuild/bin"
+cmake --build $uiBuild --parallel 4
+ctest --test-dir $uiBuild --output-on-failure
 ```
 
-## 5. 软件验证与限制
+构建产物留在 build。验证通过后交付到固定的 `output/bin/backend/backend.exe` 和 `output/bin/ui/ui_form_app.exe`，使用配套的 `windeployqt --release --compiler-runtime --no-translations` 部署 UI 依赖。保留现场配置和日志。
+
+## 5. 历史 speedup-imu 验证与限制
+
+以下为早期记录。1217 本次构建、模拟与本机启动结果见 [IMU-007](../source/ai-memory/verification/IMU-007.md)。实际偏移量和测距链路仍待现场复测。
 
 9 组 CTest 全部通过，其中导航测试含 460 项检查。后端回环试验中，OTA 尾包未确认约 15 秒后超时，迟到确认未阻塞后续指令。实板 OTA、真实无线链路及新固件下的动态定位精度仍待现场确认。
 

@@ -1,4 +1,5 @@
 #include "backend.h"
+#include "../../common/DistanceProfile.h"
 #include "base64.h"
 #include "logger.h"
 #include "uuid_proto.h"
@@ -2601,7 +2602,7 @@ void SplitBackendServer::handle_control_client(SOCKET s){
             if (p.contains("target_identity") && p["target_identity"].is_string())
               target.targetIdentity = p["target_identity"].as_string();
             if (!p.contains("ip") || !p["ip"].is_string() || !ota_target_locked(p["ip"].as_string(), target)) reject=true;
-          } else if(!scope_id_.empty() && action!="send_raw" && action!="send_sensor_at_command" && action!="set_uwb_calibration_mode" && action!="uwb_calibration_update" && action!="set_options" && action!="set_uwb_range_logging" && action!="log_tunnel_decision")reject=true;
+          } else if(!scope_id_.empty() && action!="send_raw" && action!="send_sensor_at_command" && action!="set_uwb_calibration_mode" && action!="apply_distance_profile" && action!="uwb_calibration_update" && action!="set_options" && action!="set_uwb_range_logging" && action!="log_tunnel_decision")reject=true;
           if(action=="log_tunnel_decision"){
             const auto& p=req["params"];
             if(!p.contains("project_id") || !p["project_id"].is_string() || p["project_id"].as_string()!=scope_id_)reject=true;
@@ -2669,6 +2670,7 @@ void SplitBackendServer::handle_control_client(SOCKET s){
       else if (action=="set_uwb_calibration_mode") { act_set_uwb_calibration_mode(id, req["params"]); }
       else if (action=="set_uwb_range_logging") { act_set_uwb_range_logging(id, req["params"]); }
       else if (action=="get_uwb_range_logging") { act_get_uwb_range_logging(id, req["params"]); }
+      else if (action=="apply_distance_profile") { apply_distance_profile(s,id,req); }
       else if (action=="uwb_calibration_update") { act_uwb_calibration_update(id, req["params"]); }
       else if (action=="save_data")     { act_save_data(id, req["params"]); }
       else if (action=="adjust_mode_start") { act_adjust_mode_start(id, req["params"]); }
@@ -6825,6 +6827,7 @@ std::string SplitBackendServer::make_uwb_calibration_key(int channel, double coo
 }
 
 #include "project_scope.inc"
+#include "distance_profile.inc"
 void SplitBackendServer::load_uwb_calibration_cache(){
   const std::filesystem::path path = uwb_calibration_cache_path();
   std::map<std::string, UwbCalibrationEntry> loaded;
@@ -6841,6 +6844,7 @@ void SplitBackendServer::load_uwb_calibration_cache(){
         ? static_cast<size_t>(value["received_sample_count"].as_number())
         : entry.sample_count;
       entry.average_meters = value["average_meters"].as_number();
+      if (value.contains("query_meters")) entry.query_meters = value["query_meters"].as_number();
       entry.actual_meters = value.contains("actual_meters") ? value["actual_meters"].as_number() : static_cast<double>(entry.coord_meters);
       entry.offset_meters = value["offset_meters"].as_number();
       if (value.contains("min_meters")) entry.min_meters = value["min_meters"].as_number();
@@ -6905,10 +6909,13 @@ void SplitBackendServer::load_uwb_calibration_cache(){
   push_event(ev);
 }
 
-void SplitBackendServer::save_uwb_calibration_cache(const simple_json::Value* append_history_item){
+void SplitBackendServer::save_uwb_calibration_cache(const simple_json::Value* append_history_item,
+    const std::map<std::string,UwbCalibrationEntry>* staged){
   const std::filesystem::path path = uwb_calibration_cache_path();
   std::vector<UwbCalibrationEntry> entries;
-  {
+  if (staged) {
+    for (const auto& item : *staged) entries.push_back(item.second);
+  } else {
     std::lock_guard<std::mutex> lk(uwb_calibration_mtx_);
     entries.reserve(uwb_calibration_by_key_.size());
     for (const auto& item : uwb_calibration_by_key_) entries.push_back(item.second);
@@ -6939,6 +6946,7 @@ void SplitBackendServer::save_uwb_calibration_cache(const simple_json::Value* ap
     value["sample_count"] = static_cast<int>(entry.sample_count);
     value["received_sample_count"] = static_cast<int>(entry.received_sample_count);
     value["average_meters"] = entry.average_meters;
+    if (entry.query_meters > 0) value["query_meters"] = entry.query_meters;
     value["actual_meters"] = entry.actual_meters;
     value["offset_meters"] = entry.offset_meters;
     value["min_meters"] = entry.min_meters;
@@ -6956,9 +6964,13 @@ void SplitBackendServer::save_uwb_calibration_cache(const simple_json::Value* ap
 
   std::error_code ec;
   std::filesystem::create_directories(path.parent_path(), ec);
-  std::ofstream out(path, std::ios::binary | std::ios::trunc);
-  if (!out.is_open()) throw std::runtime_error("open cache file failed");
+  auto tmp = path;
+  tmp += ".tmp";
+  std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
   out << simple_json::dump(root, 2);
+  out.close();
+  if (!out) throw std::runtime_error("write calibration cache failed");
+  std::filesystem::rename(tmp, path);
 }
 
 bool SplitBackendServer::apply_uwb_calibration(uint8_t channel,
@@ -6972,10 +6984,10 @@ bool SplitBackendServer::apply_uwb_calibration(uint8_t channel,
     for (const auto& item : uwb_calibration_by_key_) {
       const auto& entry = item.second;
       const auto ch = static_cast<uint32_t>(entry.channel);
-      table[ch][entry.actual_meters] = entry.offset_meters;
-      if (ch != 0 && table[0].find(entry.actual_meters) == table[0].end()) {
-        table[0][entry.actual_meters] = entry.offset_meters;
-      }
+      const double x = entry.query_meters > 0 ? entry.query_meters : entry.actual_meters;
+      table[ch][x] = entry.offset_meters;
+      // Only legacy profiles participate in the historical cross-channel fallback.
+      if (entry.query_meters < 0 && ch != 0 && !table[0].count(x)) table[0][x] = entry.offset_meters;
     }
   }
   const uint32_t ch = static_cast<uint32_t>(channel);

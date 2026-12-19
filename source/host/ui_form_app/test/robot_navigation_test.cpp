@@ -46,6 +46,78 @@ struct Bench {
     }
 };
 
+void estimatedStops(int hz) {
+    for(bool uwb : {false,true}) {
+        Bench b(hz,false);
+        auto& n=b.n;
+        n.segmented=true;
+        n.useUwb=uwb;
+        const QPointF origin(1,2);
+        n.start(origin,0,b.now);
+        b.until(1200);
+        auto leg=[&](bool shock) {
+            for(int i=0;i<hz;++i) {
+                const double a=(i<hz/2 ? .8 : -.8) +
+                    (shock ? .3+6.5*std::sin(i*2*3.141592653589793*25/hz) : 0);
+                b.step(int(std::lround(a*4096/9.80665)));
+            }
+            for(int i=0;i<2*hz;++i) b.step();
+        };
+        leg(true);
+        const auto first=n.displayed();
+        CHECK(n.fresh(b.now) && n.showingEstimate() && !n.inertial.lostPosition);
+        CHECK(n.segment.count==1 && n.track.size()==2 && n.track.last()==first);
+        CHECK(first==origin+n.segment.candidate && std::abs(first.x()-1.2)<.06);
+        CHECK(n.status(b.now).contains("低可信") && !n.status(b.now).contains("拒绝"));
+        // A large discrepancy can only replace this stop with a fresh pair.
+        if(uwb) {
+            Bench probe=b;
+            auto& p=probe.n;
+            const QPointF far(4,3);
+            p.observe(far,.1,probe.now,probe.now,true,probe.now-2500);
+            for(int i=0;i<hz/2;++i) probe.step();
+            p.observe(far,.1,probe.now,probe.now,true);
+            CHECK(p.displayed()==first && !p.endpointCorrected);
+            for(int i=0;i<hz/2;++i) probe.step();
+            p.observe(far,.1,probe.now,probe.now,true,probe.now-600);
+            CHECK(p.displayed()==first && !p.endpointCorrected);
+            for(int i=0;i<hz/2;++i) probe.step();
+            p.observe(far,.1,probe.now,probe.now,true,probe.now-150);
+            CHECK(p.displayed()==far && p.endpointCorrected && !p.showingEstimate());
+            CHECK(p.track.size()==2 && p.track.last()==far && p.segmentImu==first);
+            for(int i=0;i<hz;++i) probe.step(i<hz/2?335:-335);
+            for(int i=0;i<2*hz;++i) probe.step();
+            CHECK(p.displayed()==far+p.segment.delta && p.segment.count==2);
+        }
+        leg(true);
+        const auto second=n.displayed();
+        CHECK(n.segment.count==2 && second==first+n.segment.delta && n.track.size()==3);
+        CHECK(n.showingEstimate() && n.state.velocity.isNull() && n.inertial.velocity.isNull());
+        // The first range predates the stop. A later poor fix is also unusable.
+        const QPointF target=second+QPointF(.2,0);
+        n.observe(target,.1,b.now-200,b.now,true,b.now-2500);
+        CHECK(n.displayed()==second && !n.endpointCorrected);
+        n.observe(target,.3,b.now-100,b.now,true);
+        CHECK(n.displayed()==second && !n.endpointCorrected);
+        n.observe(target,.1,b.now,b.now,true);
+        const auto corrected=second+QPointF(uwb?.1:0,0);
+        CHECK(n.endpointCorrected==uwb && n.showingEstimate()==!uwb);
+        CHECK(n.track.size()==3 && n.track.last()==corrected && n.displayed()==corrected);
+        n.debug=true;
+        CHECK(n.displayed()==second && n.showingEstimate());
+        n.debug=false;
+        for(int i=0;i<hz/2;++i) b.step();
+        n.observe(target,.1,b.now,b.now,true);
+        CHECK(n.displayed()==corrected);
+        leg(false);
+        CHECK(n.segment.count==3 && n.track.size()==4 && n.comparison.size()==4);
+        CHECK(n.displayed()==corrected+n.segment.delta && n.segmentImu==second+n.segment.delta);
+        CHECK(std::abs(n.segment.delta.x()-.2)<.005 && n.showingEstimate()==!uwb);
+        b.step(32765);
+        CHECK(n.stage==Nav::Interrupted && !n.fresh(b.now));
+    }
+}
+
 void imu(int hz) {
     for(bool ready : {false,true}) {
         Bench b(hz,false,ready);
@@ -444,6 +516,7 @@ void straight(int hz) {
 }
 }
 int main() {
+    for(int hz:{100,200}) estimatedStops(hz);
     for(int hz:{100,200}) { imu(hz); schedules(hz); straight(hz); }
     for(int hz:{100,200}) { delayedNavigation(hz); motionAndExpiry(hz); }
     std::cout << checks << " checks, " << failed << " failures\n";
