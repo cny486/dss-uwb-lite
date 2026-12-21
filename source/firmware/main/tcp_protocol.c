@@ -1,4 +1,5 @@
 #include "tcp_protocol.h"
+#include "uwb_dw1000.h"
 #include "imu.h"
 #include "sd_tx_diagnostics.h"
 #include "net_utils_ls.h"
@@ -183,7 +184,7 @@ static bool dispatch_ota(const uint8_t *frame, size_t length)
     return ota_tcp_enqueue_packet(packet_seq, frame + 8, (size_t)payload_len);
 }
 
-static bool dispatch_frame(const uint8_t *frame, size_t length)
+static bool dispatch_frame(const uint8_t *frame, size_t length, uint32_t epoch)
 {
     if (length == sizeof(heartbeat_chk) &&
         memcmp(frame, heartbeat_chk, sizeof(heartbeat_chk)) == 0) {
@@ -203,6 +204,10 @@ static bool dispatch_frame(const uint8_t *frame, size_t length)
 
     if (length == 19U && memcmp(frame, AT_header, 4) == 0) {
         if (memcmp(frame + 16, EAT_ender, 3) != 0) return true;
+        if (!memcmp(frame + 4, "V2C", 3)) {
+            uwb_v2_submit(frame, epoch);
+            return true;
+        }
         if (memcmp(frame + 4, "IMUC", 4) == 0) {
             uint64_t hz = 0;
             for (unsigned i = 0; i < 8; ++i) hz |= (uint64_t)frame[8 + i] << (8 * i);
@@ -323,7 +328,7 @@ void tcp_protocol_task(void *arg)
                 continue;
             }
             sd_tx_diag_stage(SD_DIAG_PARSE, "dispatch");
-            if (!dispatch_frame(buffer, frame_length)) break;
+            if (reset_epoch != s_reset_epoch || !dispatch_frame(buffer, frame_length, reset_epoch)) break;
             memmove(buffer, buffer + frame_length, used - frame_length);
             used -= frame_length;
         }

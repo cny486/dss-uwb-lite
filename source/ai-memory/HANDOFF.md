@@ -1,5 +1,11 @@
 # 交接快照｜2026-12-19
 
+## UWB-001 · 常驻单站
+
+2026-12-21 基线 origin/new cfff4f5，分支 feature/resident-single-v2，见[方案](decisions/UWB-001.md)。先实施再独立测试审核；协议或隔离不兼容不得上线。未提交未推送。
+
+已改用独立 UCRT64 工具链，三端均已构建；根目录 `Build-UWB.cmd deploy` 完成桌面构建、测试和部署。`output/Start-UWB.cmd -Check` 验证配置。见[验证](verification/UWB-001.md)。按[未决问题](issues/UWB-001.md)复测慢连接、标定和实板时延，V2 默认关闭。同步以当前 Git 状态为准，未推送。
+
 ## GIT-001 · 完整版源码归档
 
 以 new 的 a895806 为基线，归档 IMU-012 完整版及配套后端。界面和后端 SHA-256 前缀分别为 229CD1FEE54E、16324D4B94F7，与构建结果一致。交付目录仅含 Windows 平台插件，首次离屏测试未通过，改用 Qt 6.9.1 开发环境后 9 项通过。此前各条目中的 Git 状态为当时记录。

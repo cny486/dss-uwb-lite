@@ -114,8 +114,11 @@ void AppWindow::installFusionPages() {
   f->addRow(tr("基站标定轮数（全局）"),calibrationRounds);
   f->addRow(new QLabel(tr("当前工作区")));
   auto* repeat=number(tr("合格轮次坐标最大偏差"),"Fusion/repeat",0.01,20,0.75);
-  auto* interval=new QSpinBox;interval->setRange(250,60000);interval->setSuffix(" ms");interval->setValue(cfg.value("Fusion/interval",1000).toInt());f->addRow(tr("跟踪定时周期"),interval);
+  auto* interval=new QSpinBox;interval->setRange(200,60000);interval->setSuffix(" ms");interval->setValue(cfg.value("Fusion/interval",1000).toInt());f->addRow(tr("跟踪定时周期"),interval);
   auto* fast=new QCheckBox(tr("快速实时定位（仅机器狗跟踪）"));f->addRow(fast);
+  auto* resident=new QCheckBox(tr("常驻单站 V2（机器狗和推进定位，优先于快速模式）"));f->addRow(resident);
+  resident->setToolTip(tr("需配套后端和固件。T 为单站总时限，W 不适用。未就绪时不切回旧模式。"));
+  connect(resident,&QCheckBox::toggled,fast,&QWidget::setDisabled);
   auto* samples=new QComboBox;samples->addItems({"1","3","5","7"});f->addRow(tr("目标样本数 N"),samples);
   auto* failures=new QSpinBox;failures->setRange(3,5);f->addRow(tr("连续失败次数 F"),failures);
   auto milliseconds=[&](int low,const QString& name){auto* w=new QSpinBox;w->setRange(low,500);w->setSingleStep(10);w->setSuffix(" ms");f->addRow(name,w);return w;};
@@ -126,12 +129,14 @@ void AppWindow::installFusionPages() {
     rounds->setValue(tunnel_rounds::defaultCount);
     calibrationRounds->setValue(distance_profile::defaultRounds);
     width->setValue(0);residual->setValue(0.5);repeat->setValue(0.75);interval->setValue(1000);
+    resident->setChecked(false);
     fast->setChecked(false);samples->setCurrentText("3");failures->setValue(5);stall->setValue(100);grace->setValue(100);
   });
   connect(apply,&QPushButton::clicked,constraints,[=,this]{
     if(tunnelMeasuring_){hint->setText(tr("正在测距，请在本轮结束后应用。"));return;}
     QSettings s(workSettings(),QSettings::IniFormat);s.setValue("Fusion/width",width->value());s.setValue("Fusion/residual",residual->value());s.setValue("Fusion/repeat",repeat->value());s.setValue("Fusion/interval",interval->value());
     for(auto* w:{stall,grace})w->setValue(w->value()/10*10);
+    s.setValue("Fusion/resident",resident->isChecked());
     s.setValue("Fusion/fast",fast->isChecked());s.setValue("Fusion/N",samples->currentText().toInt());s.setValue("Fusion/F",failures->value());s.setValue("Fusion/T",stall->value());s.setValue("Fusion/W",grace->value());s.sync();
     if(s.status()!=QSettings::NoError){hint->setText(tr("保存失败"));return;}
     if(auto* w=findChild<QDoubleSpinBox*>("fusionPanelWidth"))w->setValue(width->value());
@@ -147,6 +152,7 @@ void AppWindow::installFusionPages() {
     hint->setText(tr("已保存，两项全局轮数从下一次测量或标定生效。"));
   });
   auto reload=[=,this]{QSettings s(workSettings(),QSettings::IniFormat);
+    resident->setChecked(s.value("Fusion/resident",false).toBool());
     rounds->setValue(tunnel_rounds::configuredCount());
     calibrationRounds->setValue(configuredCalibrationRounds());
     fast->setChecked(s.value("Fusion/fast",false).toBool());samples->setCurrentText("3");samples->setCurrentText(s.value("Fusion/N",3).toString());failures->setValue(s.value("Fusion/F",5).toInt());stall->setValue(s.value("Fusion/T",100).toInt());grace->setValue(s.value("Fusion/W",100).toInt());

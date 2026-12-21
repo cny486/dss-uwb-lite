@@ -14584,6 +14584,11 @@ void AppWindow::processPendingSocketMessages(){
           if(fastParticipants_.contains(ip)){uwbAutoCancelled_=true;if(uwbWaitLoop_)uwbWaitLoop_->quit();}
         }
       }
+      if(ev=="uwb_v2") {
+        if(residentReceive_)residentReceive_(o["data"].toObject(),navigationNow());
+        continue;
+      }
+      if(residentReceive_ && (ev=="uwb_measure_feedback" || ev=="uwb_result" || ev=="uwb_fast"))continue;
       const qint64 rangeReceivedMs = (ev=="uwb_result" || ev=="uwb_fast") ? navigationNow() : 0;
       if (uwbViewDebugEnabled_ && (ev == "uwb_result" || ev == "uwb_fast" || ev == "uwb_measure_feedback"))
         tracePosition("backend_event", {{"type", ev}, {"data", o["data"]}});

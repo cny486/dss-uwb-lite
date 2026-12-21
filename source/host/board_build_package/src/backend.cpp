@@ -2602,7 +2602,7 @@ void SplitBackendServer::handle_control_client(SOCKET s){
             if (p.contains("target_identity") && p["target_identity"].is_string())
               target.targetIdentity = p["target_identity"].as_string();
             if (!p.contains("ip") || !p["ip"].is_string() || !ota_target_locked(p["ip"].as_string(), target)) reject=true;
-          } else if(!scope_id_.empty() && action!="send_raw" && action!="send_sensor_at_command" && action!="set_uwb_calibration_mode" && action!="apply_distance_profile" && action!="uwb_calibration_update" && action!="set_options" && action!="set_uwb_range_logging" && action!="log_tunnel_decision")reject=true;
+          } else if(!scope_id_.empty() && action!="uwb_v2" && action!="send_raw" && action!="send_sensor_at_command" && action!="set_uwb_calibration_mode" && action!="apply_distance_profile" && action!="uwb_calibration_update" && action!="set_options" && action!="set_uwb_range_logging" && action!="log_tunnel_decision")reject=true;
           if(action=="log_tunnel_decision"){
             const auto& p=req["params"];
             if(!p.contains("project_id") || !p["project_id"].is_string() || p["project_id"].as_string()!=scope_id_)reject=true;
@@ -2656,6 +2656,7 @@ void SplitBackendServer::handle_control_client(SOCKET s){
       else if (action=="set_sensor_trigger_mode") { act_set_sensor_trigger_mode(id, req["params"]); }
       else if (action=="set_sensor_uuid") { act_set_sensor_uuid(id, req["params"]); }
       else if (action=="send_raw")     { act_send_raw(id, req["params"]); }
+      else if (action=="uwb_v2")       { resident_request(id,req); }
       else if (action=="broadcast_raw"){ act_broadcast_raw(id, req["params"]); }
       else if (action=="set_options")  { act_set_options(id, req["params"]); }
       else if (action=="ota_start")    { act_ota_start(id, req["params"]); }
@@ -2693,6 +2694,7 @@ void SplitBackendServer::handle_control_client(SOCKET s){
   ui_raw_sensor_bytes_enabled_.store(false, std::memory_order_relaxed);
   ui_wave_samples_enabled_.store(true, std::memory_order_relaxed);
   sensor_dat_frame_stream_enabled_.store(false, std::memory_order_relaxed);
+  { std::lock_guard<std::mutex> lock(map_mtx_); resident_reset_locked(); }
   clear_uwb_calibration_mode("[UWB_CAL] UI control disconnected; backend auto exited calibration sampling mode");
 #ifdef _WIN32
   closesocket(s);
@@ -6827,6 +6829,7 @@ std::string SplitBackendServer::make_uwb_calibration_key(int channel, double coo
 }
 
 #include "project_scope.inc"
+#include "resident.inc"
 #include "distance_profile.inc"
 void SplitBackendServer::load_uwb_calibration_cache(){
   const std::filesystem::path path = uwb_calibration_cache_path();
@@ -7077,7 +7080,11 @@ void SplitBackendServer::act_set_uwb_calibration_mode(const std::string& id, con
   } catch (...) {
     uwb_range_logger_.write_line(u8"[自动标定] 基站配置快照解析失败");
   }
-  uwb_calibration_mode_active_.store(active);
+  {
+    std::lock_guard<std::mutex> lock(map_mtx_);
+    resident_reset_locked();
+    uwb_calibration_mode_active_.store(active);
+  }
   const int64_t deadlineMs = active ? (epoch_ms_now() + ttlMs) : 0;
   uwb_calibration_mode_deadline_ms_.store(deadlineMs);
   uwb_range_logger_.write_line(active

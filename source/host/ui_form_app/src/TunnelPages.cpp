@@ -2113,6 +2113,7 @@ void AppWindow::updateTunnelVersion(const QString& ip, const QString& version)
 }
 
 #include "FastRound.inc"
+#include "ResidentRound.inc"
 
 void AppWindow::runTunnelRound()
 {
@@ -2127,11 +2128,13 @@ void AppWindow::runTunnelRound()
   if (robots.isEmpty()) return;
   robots.sort();
   const qint64 expected = qint64(trackingInterval(workSettings())) * robots.size();
-  const bool fast = QSettings(workSettings(),QSettings::IniFormat).value("Fusion/fast",false).toBool();
+  const QSettings tracking(workSettings(),QSettings::IniFormat);
+  const bool fast = tracking.value("Fusion/fast",false).toBool();
+  const bool resident = tracking.value("Fusion/resident",false).toBool();
   for (const auto& key : robots) {
     auto nav = navigation_.find(key);
     if (nav != navigation_.end()) {
-      const int strategy = int(tunnelDevices_.value(key).trackingStrategy) + (fast ? 2 : 0);
+      const int strategy = int(tunnelDevices_.value(key).trackingStrategy) + (resident ? 4 : fast ? 2 : 0);
       nav->setExpectedPeriodMs(expected, strategy);
     }
   }
@@ -2206,6 +2209,7 @@ void AppWindow::measureTunnelTarget(const QString& uuid, bool advancing, const Q
   const QString targetAddr = normalizeUuid6(ip_uuid_suffix_.value(targetIp));
   const auto target = tunnelDevices_.value(uuid);
   const bool robot = !advancing && !pairOnly;
+  const bool residentUsed = !pairOnly && fusion.value("Fusion/resident",false).toBool();
   const bool allAnchors = robot && target.trackingStrategy == TunnelTrackingStrategy::AllAnchors;
   if (targetAddr.size() != 6 || targetIp.isEmpty() || !lastSensors_.contains(targetIp) || !projectAllows(targetIp) ||
       tunnelOtaBusy(uuid) || tunnelConflictingKeys_.contains(uuid) ||
@@ -2454,8 +2458,9 @@ void AppWindow::measureTunnelTarget(const QString& uuid, bool advancing, const Q
     };
     UwbAutoRunReport report;
     const qint64 roundStart = navigationNow();
-    fastUsed=realtime && fusion.value("Fusion/fast",false).toBool() && runFastRound(devices,schedule,robotControl,report,rangeFeedback);
-    if(!fastUsed)runAutoUwbRanging(devices, 4, false, false, false, schedule, roundText, 4, &report, rangeFeedback,
+    fastUsed=!residentUsed && realtime && fusion.value("Fusion/fast",false).toBool() && runFastRound(devices,schedule,robotControl,report,rangeFeedback);
+    if(residentUsed)runResidentRound(devices,schedule,robotControl,report,rangeFeedback);
+    else if(!fastUsed)runAutoUwbRanging(devices, 4, false, false, false, schedule, roundText, 4, &report, rangeFeedback,
                       robot || automatic ? &robotControl : nullptr);
     if (report.cancelled || !report.completed) {
       summary = QStringLiteral("测距中断");
@@ -2522,7 +2527,8 @@ void AppWindow::measureTunnelTarget(const QString& uuid, bool advancing, const Q
         tracePosition("reference_supplement", {{"group",extra.group},{"station",referenceByGroup.value(extra.group)},
             {"valid_before",points.size()},{"reason",points.size()<3 ? "missing_ranges" : "poor_geometry"}});
         UwbAutoRunReport supplement;
-        runAutoUwbRanging(devices,4,false,false,false,{extra},roundText+tr(" · 换站补测"),4,
+        if(residentUsed)runResidentRound(devices,{extra},robotControl,supplement,rangeFeedback);
+        else runAutoUwbRanging(devices,4,false,false,false,{extra},roundText+tr(" · 换站补测"),4,
                           &supplement,rangeFeedback,&robotControl);
         if (supplement.cancelled || !supplement.completed || !robotControl.running()) {
           summary = tr("换站补测中断");
@@ -2562,7 +2568,7 @@ void AppWindow::measureTunnelTarget(const QString& uuid, bool advancing, const Q
       if (uwbViewDebugEnabled_) {
         QJsonObject obs{{"group", pair.group}, {"station", key}, {"anchor_x_m", info.position.x()},
             {"anchor_y_m", info.position.y()}, {"anchor_z_m", info.height}, {"target_z_m", target.height},
-            {"dz_m", dz}, {"source", fastUsed ? "uwb_fast.distance" : "uwb_result.final_dis_or_distance"},
+            {"dz_m", dz}, {"source", residentUsed ? "uwb_v2.distance" : fastUsed ? "uwb_fast.distance" : "uwb_result.final_dis_or_distance"},
             {"used", skip.isEmpty()}, {"skip_reason", skip}};
         if (received) {
           obs["distance_m"] = distance;
@@ -2842,7 +2848,7 @@ void AppWindow::measureTunnelTarget(const QString& uuid, bool advancing, const Q
   showStatus(summary);
   refreshTunnelDevices();
   renderTunnelMap(advancing && positionAccepted);
-  if(fastUsed && tunnelTrackingTimer_->isActive() && !tunnelTrackedRobots_.isEmpty()){
+  if((fastUsed || (residentUsed && realtime)) && tunnelTrackingTimer_->isActive() && !tunnelTrackedRobots_.isEmpty()){
     fastScheduled_=true;
     tunnelTrackingTimer_->start(int(std::max<qint64>(0,period-elapsed.elapsed())));
   }

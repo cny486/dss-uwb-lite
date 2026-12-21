@@ -2196,10 +2196,18 @@ static void fast_event(int event)
     if (fast.id) port_EnableEXT_IRQ();
 }
 
+#include "uwb_v2.inc"
+
 void dw1000_irq_trrigger_event_handler(void* arg, esp_event_base_t event_base, int32_t event_id, void* event_data)
 {
    
     if (event_base != DW1000_EVENT_BASE) return;
+    if (event_id == UWB_V2_COMMAND) { resident_command(event_data); return; }
+    if (resident.role && event_id != RESET_AND_REINIT_DW1000 && event_id != UWB_DEINIT_EVENT) {
+        resident_event(event_id);
+        return;
+    }
+    if (event_id == UWB_V2_TICK) return;
 
     /* GPIO disable does not remove events already in the loop queue.
      * Ignore stale IRQ/RX/recovery/work events until an explicit init. */
@@ -2640,6 +2648,8 @@ void dss_ds_twr_start(uint16_t dst_addr){
 }
 
 void uwb_dw1000_stop_activity(void){
+    if (resident.role && resident_timer) (void)esp_timer_stop(resident_timer);
+    memset(&resident, 0, sizeof resident);
     if (fast.id && fast_timer) (void)esp_timer_stop(fast_timer);
     fast.id = 0;
     s_applied_uwb_status = UWB_STATUS_DISABLED;
@@ -2708,6 +2718,5 @@ void auto_dtr_poll(uint16_t addr){
         vTaskDelay(pdMS_TO_TICKS(50));
     }
 }
-
 
 

@@ -1323,6 +1323,7 @@ void SplitBackendServer::rx_handle_sensors_bytes(const std::string& ip, uint64_t
       push_event(rawEvent);
     }
     parse_fast(ip,session_id,data,len);
+    parse_resident(ip,session_id,data,len);
     uint64_t dat_frames_before = 0;
     bool ntp_ok_before = false;
     {

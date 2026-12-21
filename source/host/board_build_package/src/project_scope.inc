@@ -17,6 +17,12 @@ bool SplitBackendServer::scope_member_locked(const std::string& ip, unsigned add
   return count==1 && allowed;
 }
 bool SplitBackendServer::scope_packet_locked(const std::string& ip,const std::vector<uint8_t>& data){
+  // V2 must be authorized as a typed request, never via raw or broadcast.
+  for(size_t i=0;i+7<=data.size();++i){
+    if(data[i]!='A'||std::memcmp(data.data()+i,"AT+\0",4))continue;
+    if(!std::memcmp(data.data()+i+4,"V2C",3))return false;
+    if(!std::memcmp(data.data()+i+4,"UWB",3))resident_reset_locked();
+  }
   if(scope_id_.empty() && (data.size()!=19 || data[4]!='U'||data[5]!='W'||data[6]!='B'))return true;
   if(data.size()!=19 || data[0]!='A'||data[1]!='T'||data[2]!='+'||data[3]!=0||data[16]!='E'||data[17]!='A'||data[18]!='T')return false;
   std::string cmd(data.begin()+4,data.begin()+8);
@@ -93,6 +99,7 @@ void SplitBackendServer::set_project_scope(SOCKET s,const std::string& id,const 
     if(scope_id_.empty())scope_default_=uwb_calibration_by_key_;
     uwb_calibration_by_key_=!project.empty() && p.contains("snapshot")?profile:scope_default_;
     scope_members_=std::move(members);scope_epoch_=epoch;scope_id_=project;scope_pending_.clear();fast_requests_.clear();
+    resident_reset_locked();
     uwb_calibration_mode_active_.store(false);recent_uwb_measure_channels_.clear();
     resp["result"]=simple_json::object();resp["result"]["epoch"]=epoch;resp["result"]["snapshot"]=scope_snapshot_locked();resp["status"]="ok";
   } catch(...) {resp["error"]=simple_json::object();resp["error"]["message"]="invalid project scope or calibration";}

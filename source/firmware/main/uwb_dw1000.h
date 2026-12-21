@@ -1,3 +1,4 @@
+#pragma once
 #include <stdint.h>
 #include <stdbool.h>
 #include "esp_event.h"
@@ -34,7 +35,11 @@ typedef enum {
     UWB_ENTER_IDLE_EVENT = 10, // 结束当前流程并回到空闲态
 
     UWB_FAST_TICK = 11,
+    UWB_V2_COMMAND = 12,
+    UWB_V2_TICK = 13,
 } dw1000_event_id_t;
+
+void uwb_v2_submit(const uint8_t *frame, uint32_t epoch);
 
 static inline bool uwb_fast_valid(uint64_t p)
 {

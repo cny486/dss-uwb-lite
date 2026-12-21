@@ -1,4 +1,5 @@
 #pragma once
+#include "../../../common/uwb_v2.h"
 #include <string>
 #include <vector>
 #include <map>
@@ -570,6 +571,26 @@ private:
     std::string tail;
   };
   std::map<std::string,FastRequest> fast_requests_;
+  struct ResidentEndpoint {
+    std::string ip, uuid, session, identity;
+    uint16_t address=0;
+    unsigned role=0;
+    unsigned timeouts=0;
+  };
+  struct ResidentPending {
+    ResidentEndpoint source, target;
+    std::string token, epoch, tail;
+    v2_request request{}, range{};
+    bool target_active=false;
+    std::chrono::steady_clock::time_point deadline;
+  } resident_pending_;
+  std::map<std::string,ResidentEndpoint> resident_roles_;
+  uint32_t resident_seq_=0, resident_scope_=0;
+  bool resident_current_locked(const ResidentEndpoint&);
+  void resident_reset_locked();
+  bool resident_next_locked();
+  void resident_request(const std::string&,const simple_json::Value&);
+  void parse_resident(const std::string&,uint64_t,const uint8_t*,size_t);
   void parse_fast(const std::string&,uint64_t,const uint8_t*,size_t);
   std::map<std::string,unsigned> scope_pending_;
   std::map<std::string,UwbCalibrationEntry> scope_default_;
