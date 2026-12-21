@@ -2,17 +2,19 @@
 
 ## GIT-002 · Fusion 11 源码归档
 
-2026-12-21 用户已完成本版测试并要求上传，尚无量程、定位误差和切换的分项结论。用 new 的 cfff4f5 作父提交，在独立分支 fusion11 归档本地 ad0b5a8 的完整版。界面、后端及固件与[构建记录](verification/IMU-014.md)哈希一致，复跑 CTest 9/9 通过。保留原文档与第三方脚本，不含极简版源码、运行程序、二进制固件、现场配置及日志。已通过 GitHub 回读 fusion11 源码提交 54138d9，文件树 847e85c 与本地一致。后续记忆提交不变更源码。换机从远端 fusion11 继续，保留 new 作为回退点。独立开发副本与远端归档的提交历史不同，禁止强制覆盖。
+2026-12-21 用户已完成本版测试并要求上传，尚无量程、定位误差和切换的分项结论。用户指定工作目录 dss-uwb-lite-new，沿用现有 new 分支。不要在独立副本或其他分支继续开发。界面、后端及固件与[构建记录](verification/IMU-014.md)哈希一致，复跑 CTest 9/9 通过。保留原文档与第三方脚本，不含极简版源码、运行程序、二进制固件、现场配置及日志。源码 54138d9 与交接 35e3a56 已在本机接到 new 的 cfff4f5 之后。GitHub 回读 new 的 35e3a56 及完整文件树一致，已删除远端 fusion11 并再次核对。后续记忆提交不改源码。换机从 new 继续。
+
+本机入口 output/Start-UWB.cmd，配套镜像 output/firmware/DSS.bin。核对 42 个文件与测试版一致，标定文件哈希未变。旧程序和本次涉及的原文件保存在本机 build/rollback-before-Fusion11-20261221，Fusion 10 的 output/IMU-Fallback 入口保留。未刷写设备。
 
 现场启动曾出现界面与设备分别连接不同后端。先确认热点就绪，仅启动一次并核对监听地址和进程。本次归档未修改启动器，尚未确认该问题已恢复。
 
 ## IMU-014 · Fusion 11 独立副本
 
-基线 85553d8 为原工作树源码快照。程序在 output/Start-UWB.cmd，设备镜像在 output/firmware/DSS.bin。原项目未改。已完成[构建与回放](verification/IMU-014.md)。开发时未刷板。归档见 GIT-002。现场核对量程与静止重力、超限箭头及固定路线误差。无新 UWB 时不得把灰箭头当作实时航向。
+基线 85553d8 为原工作树源码快照。程序在 output/Start-UWB.cmd，设备镜像在 output/firmware/DSS.bin。最初在副本验证，现按 GIT-002 交付至原目录。已完成[构建与回放](verification/IMU-014.md)。开发时未刷板。归档见 GIT-002。现场核对量程与静止重力、超限箭头及固定路线误差。无新 UWB 时不得把灰箭头当作实时航向。
 
 ## IMU-013 · Fusion 10 独立测试版
 
-入口为 output/IMU-Fallback/Start-UWB.cmd，原入口仍是 Fusion 09。测试版使用独立构建目录 build/imu013 和 UWB_IMU_FAILOVER=ON。已完成[软件测试与回放](verification/IMU-013.md)，仅本地交付。下次在副本工程上用真实基站测试自动测距、停车恢复、断流和重连。无新鲜实测时不要使用旧点，硬故障后继续用 UWB 或重新标定 IMU。
+入口为 output/IMU-Fallback/Start-UWB.cmd，当时原入口是 Fusion 09，现已按 GIT-002 更新。测试版使用独立构建目录 build/imu013 和 UWB_IMU_FAILOVER=ON。已完成[软件测试与回放](verification/IMU-013.md)，仅本地交付。下次在副本工程上用真实基站测试自动测距、停车恢复、断流和重连。无新鲜实测时不要使用旧点，硬故障后继续用 UWB 或重新标定 IMU。
 
 ## GIT-001 · 完整版源码归档
 
