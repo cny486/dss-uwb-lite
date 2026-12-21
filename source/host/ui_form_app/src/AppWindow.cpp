@@ -14675,6 +14675,14 @@ void AppWindow::processPendingSocketMessages(){
         } else {
           const int hz = data.value("hz").toInt(-1);
           const int status = data.value("status").toInt(-1);
+          // Legacy firmware rejects the range bit as an unsupported sample rate.
+          // Retry once only on IMU_INVALID, never on timeouts or hardware errors.
+          if (state.deadline && state.wideRequest && status==1 && state.pendingHz>0) {
+            const int requested=state.pendingHz;
+            state.deadline=0;
+            requestImu(key,requested,false);
+            continue;
+          }
           if (state.deadline && status == 0 && hz != state.pendingHz) continue;
           const bool stopped = state.deadline && state.pendingHz == 0 && status == 0 && hz == 0;
           state.deadline = 0;

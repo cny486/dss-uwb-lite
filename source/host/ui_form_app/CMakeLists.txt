@@ -17,6 +17,11 @@ project(ui_form_app LANGUAGES CXX)
 
 include(CTest)
 
+option(UWB_IMU_FAILOVER "Build Fusion 11 with automatic UWB fallback" ON)
+if(UWB_IMU_FAILOVER)
+  add_compile_definitions(UWB_IMU_FAILOVER=1)
+endif()
+
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)

@@ -1339,7 +1339,8 @@ void SplitBackendServer::rx_handle_sensors_bytes(const std::string& ip, uint64_t
 
     // Extract fixed-length IMU frames before legacy scanners see binary sample bytes.
     const auto extractImu = [&](size_t start) {
-      const bool sample = buf[start + 3] == 'D';
+      const bool wide = buf[start + 3] == 'W';
+      const bool sample = wide || buf[start + 3] == 'D';
       const size_t length = sample ? 33 : 10;
       if (buf.size() - start < length) {
         imuTail = buf.slice(start, buf.size()-start);
@@ -1360,6 +1361,7 @@ void SplitBackendServer::rx_handle_sensors_bytes(const std::string& ip, uint64_t
       body["ip"] = ip;
       tag_sensor_session(body, session_id);
       if (sample) {
+        body["accel_range_g"] = wide ? 16 : 8;
         body["seq"] = static_cast<double>(be(4,4));
         body["time_us"] = std::to_string(be(8,8));
         size_t pos = 16;
@@ -1387,7 +1389,7 @@ void SplitBackendServer::rx_handle_sensors_bytes(const std::string& ip, uint64_t
       const size_t sdStart = find_bytes(buf, sdScan, "SD", 2);
       const size_t imu = find_bytes(buf, sdScan, "IMU", 3);
       if (imu < sdStart && imu + 4 <= buf.size()) {
-        const bool known = buf[imu+3] == 'D' || buf[imu+3] == 'S';
+        const bool known = buf[imu+3] == 'W' || buf[imu+3] == 'D' || buf[imu+3] == 'S';
         sdScan = known && extractImu(imu) ? imu : imu + 1;
         continue;
       }

@@ -971,7 +971,7 @@ void AppWindow::createTunnelDeviceRow(int row, const QString& ip, const QString&
     sample->setObjectName("imuSample");
     // ResizeToContents measures the cell before live samples arrive.
     const auto metrics = sample->fontMetrics();
-    sample->setMinimumSize(metrics.horizontalAdvance(tr("加速度 XYZ (g)  -8.000 / -8.000 / -8.000")) + 16,
+    sample->setMinimumSize(metrics.horizontalAdvance(tr("加速度 XYZ (g)  -16.000 / -16.000 / -16.000")) + 16,
                            4 * metrics.lineSpacing() + 12);
     sample->setTextFormat(Qt::PlainText);
     actionColumn->addWidget(sample);
@@ -1158,7 +1158,7 @@ void AppWindow::setTunnelRobotTracking(const QString& key, bool enabled)
     }
   } else if (!enabled) {
     auto nav = navigation_.find(key);
-    if (nav != navigation_.end() && nav->active() && nav->useUwb) navigation_.erase(nav);
+    if (nav != navigation_.end() && nav->active() && nav->wantsUwb()) navigation_.erase(nav);
     if (tunnelTrackedRobots_.remove(key) && tunnelMeasuringKey_ == key && uwbAutoSessionActive_) {
       uwbAutoCancelled_ = true;
       if (uwbWaitLoop_) uwbWaitLoop_->quit();
@@ -1583,6 +1583,7 @@ void AppWindow::refreshRobotImu()
   const bool live = sock_->state() == QAbstractSocket::ConnectedState;
   if (!live) robotImu_.clear();
   bool refreshMap=false;
+  QStringList startFallback, stopFallback;
   for(auto it=navigation_.begin();it!=navigation_.end();++it) {
     const auto ip=tunnelOnlineIps_.value(it.key());
     const bool busy = tunnelOtaBusy(it.key());
@@ -1592,6 +1593,15 @@ void AppWindow::refreshRobotImu()
     it->setDeviceContext(it.key(), online, busy);
     if (!online || busy) it->interrupt(busy ? tr("正在升级") : tr("设备不可用"), now);
     it->tick(now);
+    if (RobotNavigation::autoFallback && it->active()) {
+      if (it->fallback() && online && !busy && !tunnelTrackedRobots_.contains(it.key())) {
+        it->ownsTracking=true;
+        startFallback << it.key();
+      } else if (!it->wantsUwb() && it->ownsTracking) {
+        it->ownsTracking=false;
+        stopFallback << it.key();
+      }
+    }
     for (const auto& detail : it->takeDiagnostics()) {
       const auto message = QStringLiteral("[IMU] ") + detail;
       appendLog(message);
@@ -1599,6 +1609,9 @@ void AppWindow::refreshRobotImu()
     }
     refreshMap |= it->active();
   }
+  // Changing tracking refreshes device widgets. Do it outside the navigation iteration.
+  for(const auto& key:startFallback) setTunnelRobotTracking(key,true);
+  for(const auto& key:stopFallback) setTunnelRobotTracking(key,false);
   if(refreshMap && tunnelTabs_->currentWidget()==tunnelMapPage_ && !uwbView_->isHistoryDisplayed()) renderTunnelMap();
   for (int row = 0; row < tunnelDeviceRows_.size(); ++row) {
     auto* actions = tunnelDevicesTable_->cellWidget(row,6);
@@ -1634,13 +1647,14 @@ void AppWindow::refreshRobotImu()
     if (!state.received) text += tr("\n暂无数据");
     else {
       const auto& sample = state.sample;
+      text += tr(" · ±%1 g").arg(sample["accel_range_g"].toInt(8));
       const auto axes = [&](const char* x,const char* y,const char* z,double scale,int digits) {
         return QStringLiteral("%1 / %2 / %3").arg(sample[x].toInt()/scale,0,'f',digits)
             .arg(sample[y].toInt()/scale,0,'f',digits).arg(sample[z].toInt()/scale,0,'f',digits);
       };
       if (now-state.received > 1500) text += tr(" · 数据过期");
       text += tr("\n加速度 XYZ (g)  %1\n角速度 XYZ (°/s)  %2\n%3 °C · %4")
-          .arg(axes("ax","ay","az",4096.,3),axes("gx","gy","gz",32.8,1))
+          .arg(axes("ax","ay","az",RobotNavigation::countsPerG(sample),3),axes("gx","gy","gz",32.8,1))
           .arg(sample["temp"].toInt()/100.,0,'f',2)
           .arg(QDateTime::fromMSecsSinceEpoch(navigationWallTime(state.received)).toString("HH:mm:ss.zzz"));
     }
@@ -1653,6 +1667,8 @@ void AppWindow::refreshRobotImu()
     if(nav!=navigation_.cend() && nav->active()) {
       coords=tr("X %1  Y %2 m").arg(nav->displayed().x(),0,'f',2).arg(nav->displayed().y(),0,'f',2);
       if(nav->headingValid(now)) coords+=tr(" · 航向 %1°").arg(nav->heading(),0,'f',1);
+      if(nav->showHeldHeading(now)) coords+=tr(" · 灰箭头为末次航向");
+      if(nav->recentRepair(now)) coords+=tr("\n加速度单帧饱和 · 已插值，可信度降低");
       coords+='\n'+nav->status(now);
     }
     if(imuDebug_ && (nav==navigation_.cend() || !nav->active())) coords=tr("DEBUG · 尚无 IMU 定位");
@@ -1890,7 +1906,7 @@ void AppWindow::renderTunnelMap(bool fit)
   auto* measured = makePoints(tr("全部重新推进"), QColor("#8b49bd"), QCPScatterStyle::ssTriangle);
   auto* candidates = makePoints(QStringLiteral("待确认基站"), QColor("#b86d12"), QCPScatterStyle::ssDiamond);
   auto* robots = makePoints(QStringLiteral("机器狗"), QColor("#2563ba"), QCPScatterStyle::ssDisc);
-  auto* stale = makePoints(QStringLiteral("位置过期"), QColor("#7a8493"), QCPScatterStyle::ssCross);
+  auto* stale = makePoints(QStringLiteral("位置过期"), QColor("#7a8493"), QCPScatterStyle::ssCircle);
   const qint64 now = QDateTime::currentMSecsSinceEpoch();
   const auto request = tunnelMapPage_->property("fusionFlashUuid").toString();
   if (!request.isEmpty()) {
@@ -1959,11 +1975,14 @@ void AppWindow::renderTunnelMap(bool fit)
         path->removeFromLegend(); path->setPen(QPen(color,2));
         int index=0;
         for(const auto& point:samples) path->addData(index++,point.x(),point.y());
-        addPoint(nav->fresh(navigationNow())?robots:stale,pos,label);
-        if(nav->headingValid(navigationNow())) {
+        const auto instant=navigationNow();
+        const bool held=nav->showHeldHeading(instant);
+        addPoint(nav->fresh(instant)?robots:stale,pos,label);
+        if(held || nav->headingValid(instant)) {
           auto* arrow=new QCPItemLine(tunnelPlot_);
-          arrow->setHead(QCPLineEnding::esSpikeArrow); arrow->setPen(QPen(color,2));
-          const auto angle=qDegreesToRadians(nav->heading());
+          arrow->setHead(QCPLineEnding::esSpikeArrow);
+          arrow->setPen(held ? QPen(stale->pen().color(),2,Qt::DashLine) : QPen(color,2));
+          const auto angle=qDegreesToRadians(held ? nav->heldHeading() : nav->heading());
           arrow->start->setCoords(pos);
           arrow->end->setCoords(pos+QPointF(std::cos(angle),std::sin(angle))*(.045*tunnelPlot_->xAxis->range().size()));
         }

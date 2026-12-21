@@ -47,10 +47,11 @@ struct Bench {
 };
 
 void estimatedStops(int hz) {
-    for(bool uwb : {false,true}) {
+    for(bool uwb : {false,true}) for(bool segmented : {true,false}) {
+        if(!segmented && !Nav::autoFallback) continue;
         Bench b(hz,false);
         auto& n=b.n;
-        n.segmented=true;
+        n.segmented=segmented;
         n.useUwb=uwb;
         const QPointF origin(1,2);
         n.start(origin,0,b.now);
@@ -64,6 +65,54 @@ void estimatedStops(int hz) {
             for(int i=0;i<2*hz;++i) b.step();
         };
         leg(true);
+        if(Nav::autoFallback) {
+            CHECK(n.stage==Nav::Running && n.fallback() && n.wantsUwb());
+            CHECK(!n.fresh(b.now) && !n.headingValid(b.now));
+            const auto ba=n.state.ba, bg=n.state.bg;
+            const auto start=n.started;
+            const QPointF fix(5,6);
+            n.observe(fix,.1,b.now-100,b.now,true,start);
+            CHECK(!n.fresh(b.now));
+            n.observe(fix,.1,b.now,b.now,true,b.now-50);
+            CHECK(n.source==Nav::Uwb && n.fresh(b.now) && n.displayed()==fix && !n.headingValid(b.now));
+            CHECK(n.fallback() && n.pendingMs==b.now);
+            const auto firstFix=b.now;
+            for(int i=0;i<hz/2;++i) b.step();
+            n.observe(fix,.1,b.now,b.now,true,firstFix);
+            CHECK(n.fallback());
+            for(int i=0;i<hz/2;++i) b.step();
+            n.observe(fix,.35,b.now,b.now,true,b.now-150);
+            CHECK(n.fallback());
+            for(int i=0;i<hz/2;++i) b.step();
+            n.observe({6,6},.1,b.now,b.now,true,b.now-150);
+            CHECK(n.fallback() && n.displayed()==QPointF(6,6));
+            for(int i=0;i<hz/2;++i) b.step();
+            n.observe(fix,.1,b.now,b.now,true,b.now-150);
+            CHECK(n.fallback() && n.displayed()==fix);
+            for(int i=0;i<hz/2;++i) b.step();
+            n.observe(fix,.1,b.now,b.now,true,b.now-150);
+            CHECK(!n.fallback() && n.wantsUwb()==uwb && n.headingValid(b.now));
+            CHECK(n.displayed()==fix && n.started==start && n.state.ba==ba && n.state.bg==bg);
+            CHECK(n.corrected==b.now && !n.state.lostPosition && n.state.velocity.isNull());
+            leg(false);
+            CHECK(!n.fallback() && n.fresh(b.now) && std::abs(n.displayed().x()-5.2)<.02);
+            b.step(32765);
+            CHECK(n.stage==Nav::Running && !n.fallback());
+            b.step(32765);
+            CHECK(n.stage==Nav::Running && n.fallback() && n.showHeldHeading(b.now));
+            b.step(32765);
+            CHECK(n.stage==Nav::Interrupted && n.wantsUwb() && !n.fresh(b.now));
+            b.step();
+            n.observe({7,8},.1,b.now,b.now,true);
+            CHECK(n.displayed()==QPointF(7,8) && n.fresh(b.now) && !n.headingValid(b.now));
+            n.tick(b.now+3001);
+            CHECK(!n.fresh(b.now+3001) && n.source==Nav::Frozen && !n.showHeldHeading(b.now+3001));
+            n.observe({9,9},.1,b.now+1,b.now+3002,true);
+            CHECK(n.displayed()==QPointF(7,8) && !n.fresh(b.now+3002));
+            n.observe({9,9},.1,b.now+3100,b.now+3200,true);
+            CHECK(n.fresh(b.now+3200) && n.displayed()==QPointF(9,9) && n.fallback());
+            continue;
+        }
         const auto first=n.displayed();
         CHECK(n.fresh(b.now) && n.showingEstimate() && !n.inertial.lostPosition);
         CHECK(n.segment.count==1 && n.track.size()==2 && n.track.last()==first);
@@ -138,7 +187,7 @@ void imu(int hz) {
     }
     {
         Bench b(hz,false);
-        b.n.tick(b.now+2001);
+        b.n.tick(b.now+(Nav::autoFallback?10001:2001));
         CHECK(b.n.stage==Nav::Failed);
     }
     {
@@ -160,7 +209,7 @@ void imu(int hz) {
         CHECK(b.n.stage==Nav::Running && b.n.firstFault.contains("dog") && !b.n.recoveryLog.isEmpty());
         CHECK(b.n.takeDiagnostics().size()==2 && b.n.takeDiagnostics().isEmpty());
         b.send(b.seq+1,b.us+3500000/hz+1);
-        CHECK(b.n.takeDiagnostics().size()==1 && b.n.takeDiagnostics().isEmpty());
+        CHECK(b.n.takeDiagnostics().size()==(Nav::autoFallback?2:1) && b.n.takeDiagnostics().isEmpty());
         CHECK(b.n.stage==Nav::Interrupted && !b.n.trusted(b.now));
         b.n.observe({2,0},.1,b.now-1,b.now);
         CHECK(!b.n.fresh(b.now));
@@ -219,7 +268,16 @@ void imu(int hz) {
         for(int i=b.dt;i<600;i+=b.dt) b.step(0,0);
         CHECK(b.n.trusted(b.now) && !b.n.recoveryLog.isEmpty());
         CHECK(b.n.history.back().input.ms-(b.n.history.end()-2)->input.ms==b.dt);
-        b.n.tick(b.now+2001);
+        if(Nav::autoFallback) {
+            b.n.tick(b.now+2001);
+            CHECK(b.n.stage==Nav::Running && b.n.waitingForImu());
+            b.step(0,4000);
+            for(int i=b.dt;i<4000;i+=b.dt) b.step(0,0);
+            CHECK(b.n.stage==Nav::Running && b.n.trusted(b.now) && !b.n.waitingForImu());
+            b.n.tick(b.now+10000);
+            CHECK(b.n.stage==Nav::Running && b.n.waitingForImu());
+        }
+        b.n.tick(b.now+(Nav::autoFallback?10001:2001));
         CHECK(b.n.stage==Nav::Interrupted);
     }
 }
@@ -371,7 +429,7 @@ void delayedNavigation(int hz) {
             b.now+=940;
             b.send(b.seq+1,b.us+940000);
         } else {
-            b.step(0,2001);
+            b.step(0,Nav::autoFallback?10001:2001);
         }
         CHECK(b.n.stage==Nav::Interrupted && !b.n.headingValid(b.now));
         b.step();
@@ -489,6 +547,53 @@ void motionAndExpiry(int hz) {
         CHECK(b.n.measuredMs==b.n.started+4000 && b.n.status(b.now).contains("推算时限"));
     }
 }
+void saturation(int hz) {
+    if(!Nav::autoFallback) return;
+    for(bool segmented:{false,true}) {
+        Bench b(hz); b.n.segmented=segmented;
+        b.step(100); b.step(32767); b.step(300);
+        CHECK(b.n.stage==Nav::Running && !b.n.fallback() && b.n.recentRepair(b.now));
+        auto repaired=(b.n.history.end()-2)->input;
+        CHECK(repaired.gap && std::abs(repaired.force.z()-200*9.80665/4096)<.001);
+        b.step(-32768); b.step(); b.step(32760);
+        CHECK(b.n.stage==Nav::Interrupted && b.n.showHeldHeading(b.now));
+        Bench c(hz); c.n.segmented=segmented; c.n.useUwb=false;
+        c.step(); c.step(-32768); c.step(32767);
+        CHECK(c.n.stage==Nav::Running && c.n.fallback() && c.n.wantsUwb());
+        CHECK(!c.n.fresh(c.now) && c.n.showHeldHeading(c.now));
+        c.until(2500);
+        c.n.observe({1,1},.05,c.now-20,c.now,true,c.now-100);
+        CHECK(c.n.fresh(c.now) && !c.n.showHeldHeading(c.now));
+        c.until(3000);
+        c.n.observe({1,1},.05,c.now-20,c.now,true,c.now-100);
+        CHECK(!c.n.fallback() && c.n.stage==Nav::Running);
+        Bench d(hz); d.n.segmented=segmented;
+        d.step(); const auto yaw=d.n.heading();
+        d.step(32760); d.step(32761); d.step(32762);
+        CHECK(d.n.stage==Nav::Interrupted && d.n.showHeldHeading(d.now));
+        CHECK(d.n.heldHeading()==yaw && !d.n.headingValid(d.now));
+        CHECK(d.n.status(d.now).contains("频繁饱和"));
+        d.n.observe({3,4},.1,d.now+10,d.now+20,true,d.now-1);
+        CHECK(!d.n.fresh(d.now+20));
+        d.n.observe({3,4},.1,d.now+100,d.now+120,true,d.now+1);
+        CHECK(d.n.fresh(d.now+120) && !d.n.showHeldHeading(d.now+120));
+        Bench e(hz); e.step(32767); e.step(0,-1,2);
+        CHECK(e.n.stage==Nav::Interrupted && e.n.showHeldHeading(e.now));
+        Bench f(hz); f.step(-32768); f.n.tick(f.now+501);
+        CHECK(f.n.stage==Nav::Interrupted && f.n.showHeldHeading(f.now+501));
+    }
+    Bench wide(hz,false,false);
+    for(int i=0;i<hz*5+12;++i) {
+        wide.now+=wide.dt; wide.us+=wide.dt*1000;
+        wide.n.sample({{"seq",qint64(++wide.seq)},{"time_us",QString::number(wide.us)},
+            {"accel_range_g",16},{"ax",2048},{"ay",0},{"az",0},{"gx",0},{"gy",0},{"gz",0}},wide.now);
+    }
+    CHECK(wide.n.stage==Nav::Ready && std::abs(wide.n.gNorm-1)<.0001);
+    wide.n.start({},90,wide.now);
+    CHECK(wide.n.stage==Nav::Running);
+    wide.step();
+    CHECK(wide.n.stage==Nav::Interrupted && wide.n.reason.contains("量程"));
+}
 void straight(int hz) {
     {
         Bench b(hz); b.n.debug=true;
@@ -516,7 +621,7 @@ void straight(int hz) {
 }
 }
 int main() {
-    for(int hz:{100,200}) estimatedStops(hz);
+    for(int hz:{100,200}) { saturation(hz); estimatedStops(hz); }
     for(int hz:{100,200}) { imu(hz); schedules(hz); straight(hz); }
     for(int hz:{100,200}) { delayedNavigation(hz); motionAndExpiry(hz); }
     std::cout << checks << " checks, " << failed << " failures\n";

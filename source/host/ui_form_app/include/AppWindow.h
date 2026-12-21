@@ -468,6 +468,7 @@ private:
     QJsonObject sample;
     qint64 received = 0, deadline = 0;
     int hz = -1, selectedHz = 10, pendingHz = -1;
+    bool wideRequest = false;
     QString error;
   };
   QHash<QString, ImuState> robotImu_;
@@ -475,7 +476,7 @@ private:
   QHash<QString, RobotNavigation> navigation_;
   void openNavigation(const QString& key);
   void stopNavigation(const QString& key);
-  void requestImu(const QString& key, int hz);
+  void requestImu(const QString& key, int hz, bool wide=true);
   QLabel* imuOverlay_ = nullptr;
   void refreshRobotImu();
   QLineEdit* tunnelCommand_ = nullptr;

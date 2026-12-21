@@ -56,7 +56,11 @@ void AppWindow::installFusionPages() {
   arrow(-1); strip->addWidget(appearance,1); arrow(1);
   appearance->layout()->setContentsMargins(2,2,2,2);
   appearance->show();
+#ifdef UWB_IMU_FAILOVER
+  setWindowTitle(tr("UWB Station Lite · Fusion 11 · IMU 分级保护与 UWB 定位"));
+#else
   setWindowTitle(tr("UWB Station Lite · Fusion 09"));
+#endif
   QSettings cfg("dss","uwb_station_fusion");
   auto* net = new QGroupBox(tr("网络"));
   grid->addWidget(net,0,0);

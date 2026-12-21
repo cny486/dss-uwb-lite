@@ -31,6 +31,10 @@ static i2c_master_bus_handle_t bus;
 static i2c_master_dev_handle_t device;
 static uint32_t epoch, sequence;
 static uint16_t rate;
+static bool wide_accel;
+// IMUC bit 16 requests ±16 g. Legacy hosts leave it clear. Older devices
+// reject the extended rate with IMU_INVALID, allowing a single 8 g retry.
+enum { IMU_WIDE_FLAG = 1U << 16 };
 static int64_t origin_us;
 static uint64_t slot;
 enum { IMU_MAX_HZ = 2000, IMU_BATCH_HZ = 250, IMU_MAX_READ_ERRORS = 3 };
@@ -195,7 +199,7 @@ static void stop(void)
     }
 }
 
-static uint8_t start_sensor(uint16_t hz)
+static uint8_t start_sensor(uint16_t hz, bool wide)
 {
     const i2c_master_bus_config_t cfg = {
         .i2c_port = I2C_NUM_1, .sda_io_num = GPIO_NUM_17, .scl_io_num = GPIO_NUM_18,
@@ -232,7 +236,7 @@ static uint8_t start_sensor(uint16_t hz)
     vTaskDelay(pdMS_TO_TICKS(50));
     // MPU6050: only write 0x19..0x1c. DLPF=0 enables 8 kHz gyro
     // updates, but acceleration remains at 1 kHz even in this mode.
-    const uint8_t setup[] = {REG_DIV, 0, hz > 1000 ? 0 : 3, 0x10, 0x10};
+    const uint8_t setup[] = {REG_DIV, 0, hz > 1000 ? 0 : 3, 0x10, wide ? 0x18 : 0x10};
     const size_t n = sizeof(setup) - 1;
     uint8_t check[4];
     if (i2c_master_transmit(device, setup, n + 1, 30) != ESP_OK ||
@@ -251,8 +255,11 @@ static void configure(imu_command_t cmd)
     if (!connected(cmd.epoch)) return;
     if (epoch != cmd.epoch) stop();
     epoch = cmd.epoch;
+    const bool wide = (cmd.hz & IMU_WIDE_FLAG) != 0;
+    cmd.hz &= ~(uint64_t)IMU_WIDE_FLAG;
     if (cmd.hz > IMU_MAX_HZ) { respond(IMU_INVALID, rate, epoch); return; }
     if (rate) flush_samples();
+    if (rate && wide != wide_accel) stop();
     // Repeated requests must not postpone the next sample (especially at 1 Hz).
     if (rate && rate == cmd.hz) { respond(IMU_OK, rate, epoch); return; }
     if (!cmd.hz) { stop(); respond(IMU_OK, 0, epoch); return; }
@@ -271,12 +278,13 @@ static void configure(imu_command_t cmd)
     if (rate) {
         pause_sampling();
     } else {
-        uint8_t status = start_sensor((uint16_t)cmd.hz);
+        uint8_t status = start_sensor((uint16_t)cmd.hz, wide);
         if (status != IMU_OK || !connected(epoch)) {
             stop();
             respond(status, 0, epoch);
             return;
         }
+        wide_accel = wide;
         sequence = 0;
     }
     uint32_t poll_us = (1000000U + cmd.hz / 2) / cmd.hz;
@@ -326,7 +334,7 @@ static void publish(const uint8_t *data, uint64_t us)
     // Leave room in the shared queue for UWB, control and IMUS replies.
     // Keep incrementing sequence on a drop to make it visible at the host.
     const uint32_t seq = sequence++;
-    uint8_t frame[33] = {'I','M','U','D'};
+    uint8_t frame[33] = {'I','M','U',wide_accel ? 'W' : 'D'};
     for (unsigned i = 0; i < 4; ++i) frame[7-i] = seq >> (8*i);
     for (unsigned i = 0; i < 8; ++i) frame[15-i] = us >> (8*i);
     memcpy(frame + 16, data, 6);

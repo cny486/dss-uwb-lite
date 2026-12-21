@@ -19,7 +19,7 @@ qint64 AppWindow::navigationWallTime(qint64 timestamp) {
     return timestamp ? QDateTime::currentMSecsSinceEpoch() - navigationNow() + timestamp : 0;
 }
 
-void AppWindow::requestImu(const QString& key,int hz) {
+void AppWindow::requestImu(const QString& key,int hz,bool wide) {
     const auto ip=tunnelOnlineIps_.value(key);
     if(ip.isEmpty() || !lastSensors_.contains(ip) || tunnelKeyForIp(ip)!=key || !projectAllows(ip) ||
        tunnelConflictingKeys_.contains(key) || tunnelOtaBusy(key) || tunnelUuidUpdates_.contains(ip) ||
@@ -34,6 +34,8 @@ void AppWindow::requestImu(const QString& key,int hz) {
     QByteArray cmd("IMUC");
     cmd.append(char(hz & 255));
     cmd.append(char(hz >> 8));
+    imu.wideRequest=wide && hz>0;
+    if(imu.wideRequest) cmd.append(char(1)); // IMUC rate bit 16
     sendTunnelExactAt(ip,cmd,"tunnel-imu-"+ip);
     refreshRobotImu();
 }
@@ -80,6 +82,12 @@ void AppWindow::openNavigation(const QString& key) {
     form->addRow(live,segments);
     auto* fusion=new QCheckBox(tr("启用 UWB 纠偏"));
     fusion->setChecked(true); form->addRow(fusion);
+    if(RobotNavigation::autoFallback) {
+        fusion->setText(tr("正常定位时启用 UWB 纠偏"));
+        auto* notice=new QLabel(tr("IMU 故障自动切换 UWB，即使未勾选纠偏。停车漂移过大时请保持静止，两轮有效测距确认后自动恢复。"));
+        notice->setWordWrap(true);
+        form->addRow(notice);
+    }
     auto field=[&](QString caption,double max) {
         auto* spin=new QDoubleSpinBox;
         spin->setRange(-max,max); spin->setDecimals(3); form->addRow(caption,spin); return spin;
@@ -271,7 +279,8 @@ void AppWindow::openNavigation(const QString& key) {
         if(ready || n.active()) msg+=tr("\n朝上轴 %1 · 参考轴 %2 · 安装偏角 %3°")
             .arg(axisName(n.up),axisName(n.reference)).arg(mounting->value(),0,'f',3);
         if(n.active()) msg+=tr("\nX %1  Y %2 m").arg(n.displayed().x(),0,'f',2).arg(n.displayed().y(),0,'f',2);
-        if(n.active() && n.inertial.lostPosition) msg+=tr("\n纯 IMU 对照缺失位移，需重新标定");
+        if(n.active() && n.inertial.lostPosition) msg+=RobotNavigation::autoFallback ?
+            tr("\n独立 IMU 对照缺段，不影响 UWB 定位") : tr("\n纯 IMU 对照缺失位移，需重新标定");
         else if(n.active() && n.segmented) msg+=tr("\n实时 IMU 对照：%1, %2 m").arg(n.inertial.position.x(),0,'f',2).arg(n.inertial.position.y(),0,'f',2);
         else if(n.active()) msg+=tr("\n分段对照：%1 · %2, %3 m").arg(n.segment.status).arg(n.segmentImu.x(),0,'f',2).arg(n.segmentImu.y(),0,'f',2);
         info->setText(msg);

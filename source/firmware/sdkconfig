@@ -917,6 +917,13 @@ CONFIG_PARTITION_TABLE_MD5=y
 # end of DSS test options
 
 #
+# DSS IMU acquisition
+#
+# default:
+# CONFIG_DSS_IMU_FIFO is not set
+# end of DSS IMU acquisition
+
+#
 # DSS debug options
 #
 # default:

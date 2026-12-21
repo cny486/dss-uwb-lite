@@ -11,6 +11,11 @@
 // One session per robot. Host milliseconds align observations; only device microseconds drive integration.
 class RobotNavigation {
 public:
+#ifdef UWB_IMU_FAILOVER
+    static constexpr bool autoFallback = true;
+#else
+    static constexpr bool autoFallback = false;
+#endif
     enum Stage { Idle, Calibrating, Ready, Running, Interrupted, Failed } stage = Idle;
     struct State {
         int frontAxis=1;
@@ -64,11 +69,22 @@ public:
     QPointF segmentImu;
     // A later clean leg still starts at the previous estimated position.
     bool estimatedEndpoint=false, estimatedImu=false;
-    bool showingEstimate() const { return segmented && (debug ? estimatedImu : estimatedEndpoint); }
+    bool fallback() const { return autoFallback && (stage==Interrupted || (stage==Running && lostSince)); }
+    bool wantsUwb() const { return useUwb || fallback(); }
+    bool showingEstimate() const { return segmented && (debug ? estimatedImu : !fallback() && estimatedEndpoint); }
     QPointF displayed() const { return debug ? (segmented ? segmentImu : inertial.position) : reliable; }
     bool fresh(qint64 now) const { return debug ? imuCurrent(now) && !inertial.lostPosition : trusted(now); }
     bool headingValid(qint64 now) const { return imuCurrent(now) && fresh(now) && (debug || source==Estimate); }
     double heading() const;
+    bool showHeldHeading(qint64 now) const {
+        // Do not move an old heading onto a later UWB-only fix.
+        return fallback() && !fresh(now) && haveHeading && measuredMs<=fallbackSince;
+    }
+    bool recentRepair(qint64 now) const { return stage==Running && !fallback() && now<repairUntil; }
+    double heldHeading() const { return lastHeading; }
+    static double countsPerG(const QJsonObject& d) {
+        return d["accel_range_g"].toInt(8)==16 ? 2048. : 4096.;
+    }
     bool active() const { return stage == Running || stage == Interrupted; }
     int freshMs(int minimum=500) const { return qMax(minimum,1500/qMax(1,rate)); }
     bool canStart(qint64 now) const {
@@ -110,6 +126,8 @@ private:
     qint64 endpointSince = 0, acceptedFirstRange = 0, acceptedArrival = 0;
     double acceptedResidual = 0;
     qint64 lostSince=0; // while invalid, advances to the last break in the current stop
+    qint64 fallbackSince=0; // fixed boundary for UWB-only display, also while moving
+    void beginFallback(qint64 now, QString cause);
     QString lostReason;
     void correctEndpoint(qint64 now);
     QStringList motionLog;
@@ -127,4 +145,14 @@ private:
     void drain(qint64 now);
     void apply(const Observation&);
     void resetWindow();
+    void integrateSample(const QJsonObject&,qint64 now,bool repaired=false, bool suspend=false);
+    void rememberHeading(qint64 now);
+    bool haveHeading=false, previousValid=false;
+    double lastHeading=0;
+    struct ClippedSample { QJsonObject frame; qint64 arrival; };
+    ClippedSample clip{};
+    std::deque<qint64> clipTimes;
+    QVector3D previousAccel;
+    int rangeG=0;
+    qint64 repairUntil=0;
 };
