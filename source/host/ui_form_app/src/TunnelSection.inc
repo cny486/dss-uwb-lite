@@ -50,22 +50,10 @@ AppWindow::TunnelSection AppWindow::tunnelSection(const QString& exclude, bool f
   section.from=cfg.value("section/from").toString();
   section.heading=cfg.value("section/heading",0).toDouble();
   QStringList keys[2]{cfg.value("section/left").toStringList(),cfg.value("section/right").toStringList()};
-  if (fixedOnly) {
-    // setTunnelSection may have computed both heading and boundary from
-    // advancing stations. Keep a manual line only if its controls are fixed.
-    const auto selected=keys[0]+keys[1];
-    const bool fixedLine=section.mode=="manual" && section.from.isEmpty() && !selected.isEmpty() &&
-        std::all_of(selected.cbegin(),selected.cend(),[&](const QString& key) {
-          const auto it=tunnelDevices_.constFind(key);
-          return it!=tunnelDevices_.cend() && it->role==TunnelRole::InitialAnchor &&
-              it->confirmed && !it->positionExpired && rangingStationIssue(key).isEmpty();
-        });
-    if (!fixedLine) {
-      section={};
-      section.mode=section.id="entrance";
-      keys[0].clear();
-      keys[1].clear();
-    }
+  if (fixedOnly && section.mode=="manual") {
+    section.manualKeys[0]=keys[0];
+    section.manualKeys[1]=keys[1];
+    return section;
   }
   const double angle=qDegreesToRadians(section.heading);
   section.forward={std::sin(angle),std::cos(angle)};
@@ -74,7 +62,7 @@ AppWindow::TunnelSection AppWindow::tunnelSection(const QString& exclude, bool f
   QMap<QString,QPointF> points;
   for (auto it=tunnelDevices_.cbegin(); it!=tunnelDevices_.cend(); ++it) {
     if (fixedOnly && (it->role!=TunnelRole::InitialAnchor || !rangingStationIssue(it.key()).isEmpty())) continue;
-    if (it.key()!=exclude && !it->positionExpired && it->confirmed && it->role!=TunnelRole::Robot && !tunnelConflictingKeys_.contains(it.key()) &&
+    if (it.key()!=exclude && !it->positionExpired && it->confirmed && it->role!=TunnelRole::Robot && !tunnelConflictingKeys_.contains(it.key()) && !tunnelDuplicateUuidKeys_.contains(it.key()) &&
         (section.mode!="entrance" || it->role==TunnelRole::InitialAnchor))
       points.insert(it.key(),it->position);
   }
@@ -99,15 +87,114 @@ AppWindow::TunnelSection AppWindow::tunnelSection(const QString& exclude, bool f
     });
     if (!conflict) section.walls[side]=fitSide(available,points,section.forward,tolerance);
   }
-  const double width=cfg.value("Fusion/width",0).toDouble();
-  for (int side=0;side<2;++side) {
-    if (!keys[side].isEmpty() || !section.walls[1-side].valid || width<=0) continue;
-    auto line=section.walls[1-side];
-    line.centre+=QPointF(line.tangent.y(),-line.tangent.x())*(side?width:-width);
-    line.inferred=true;
-    section.walls[side]=line;
-  }
   return section;
+}
+
+QWidget* AppWindow::tunnelConstraints(QPushButton* apply)
+{
+  auto* panel=new QWidget;
+  auto* layout=new QVBoxLayout(panel);
+  layout->setContentsMargins(0,0,0,0);
+  auto* row=new QHBoxLayout;
+  layout->addLayout(row);
+  row->setSpacing(5);
+  auto* widthOn=new QCheckBox(tr("宽度约束"));
+  auto* lineOn=new QCheckBox(tr("直线约束"));
+  auto* width=new QDoubleSpinBox;
+  width->setObjectName(apply ? "fusionPanelWidth" : "fusionSettingsWidth");
+  auto* tolerance=new QDoubleSpinBox;
+  for (auto* box:{width,tolerance}) {
+    box->setDecimals(3);
+    box->setRange(0,500);
+    box->setSuffix(" m");
+    box->setSingleStep(0.05);
+  }
+  width->setToolTip(tr("两侧天线在同一横断面上的水平间距"));
+  tolerance->setToolTip(tr("宽度允许偏差"));
+  row->addWidget(widthOn);
+  row->addWidget(width);
+  row->addWidget(new QLabel(tr("±")),0,Qt::AlignCenter);
+  row->addWidget(tolerance);
+  auto* lineRow=new QHBoxLayout;
+  layout->addLayout(lineRow);
+  lineRow->addWidget(lineOn);
+  auto* snap=new QDoubleSpinBox;
+  snap->setDecimals(3);
+  snap->setRange(0.001,99999);
+  snap->setSingleStep(0.05);
+  snap->setSuffix(" m");
+  lineRow->addWidget(new QLabel(tr("贴线偏差")));
+  lineRow->addWidget(snap);
+  lineRow->addStretch();
+  if (!apply) {
+    apply=new QPushButton(tr("应用约束"));
+    lineRow->addWidget(apply);
+  }
+  auto* status=new QLabel;
+  status->setWordWrap(true);
+  layout->addWidget(status);
+  const auto update=[=,this] {
+    const auto cfg=tunnel_route::loadConfig(workSettings());
+    const auto w=width->value(), delta=tolerance->value();
+    const bool dirty=widthOn->isChecked()!=cfg.widthEnabled || lineOn->isChecked()!=cfg.lineEnabled ||
+        w!=cfg.width || delta!=cfg.tolerance || snap->value()!=cfg.snap;
+    QString text=dirty ? tr("配置已修改，尚未应用 · ") : QString();
+    text+=tr("当前生效：%1").arg(cfg.modeName());
+    if (cfg.widthEnabled)
+      text+=tr(" [%1, %2] m").arg(cfg.width-cfg.tolerance,0,'f',3).arg(cfg.width+cfg.tolerance,0,'f',3);
+    if (cfg.lineEnabled) text+=tr(" · 贴线偏差 %1 m").arg(cfg.snap,0,'f',3);
+    if (dirty && widthOn->isChecked())
+      text+=delta<w ? tr(" · 待应用 [%1, %2] m").arg(w-delta,0,'f',3).arg(w+delta,0,'f',3)
+                    : tr(" · 宽度须大于允许偏差");
+    status->setText(text);
+  };
+  const auto showDraft=[=](bool wOn,bool lOn,double w,double delta,double distance) {
+    QSignalBlocker a(widthOn),b(lineOn),c(width),d(tolerance),e(snap);
+    widthOn->setChecked(wOn);
+    lineOn->setChecked(lOn);
+    width->setValue(w);
+    tolerance->setValue(delta);
+    snap->setValue(distance);
+    update();
+  };
+  const auto publish=[=,this] {
+    emit constraintDraftChanged(widthOn->isChecked(),lineOn->isChecked(),width->value(),tolerance->value(),snap->value());
+  };
+  connect(this,&AppWindow::constraintDraftChanged,panel,showDraft);
+  for (auto* box:{width,tolerance,snap}) connect(box,&QDoubleSpinBox::valueChanged,panel,publish);
+  for (auto* box:{widthOn,lineOn}) connect(box,&QCheckBox::toggled,panel,publish);
+  const auto reload=[=,this] {
+    const auto cfg=tunnel_route::loadConfig(workSettings());
+    showDraft(cfg.widthEnabled,cfg.lineEnabled,cfg.width,cfg.tolerance,cfg.snap);
+  };
+  connect(this,&AppWindow::workspaceChanged,panel,reload);
+  connect(this,&AppWindow::tunnelSectionChanged,panel,update);
+  reload();
+  connect(apply,&QPushButton::clicked,panel,[=,this] {
+    if (tunnelMeasuring_) {
+      QMessageBox::information(panel,tr("应用约束"),tr("请在本轮测距或计算结束后应用。"));
+      return;
+    }
+    auto cfg=tunnel_route::loadConfig(workSettings());
+    const auto old=tunnel_route::configBytes(cfg);
+    cfg.widthEnabled=widthOn->isChecked();
+    cfg.lineEnabled=lineOn->isChecked();
+    cfg.width=width->value();
+    cfg.tolerance=tolerance->value();
+    cfg.snap=snap->value();
+    const auto error=tunnel_route::settings::validate(cfg);
+    if (old!=tunnel_route::configBytes(cfg)) cfg.previewPending=true;
+    if (!error.isEmpty() || !tunnel_route::saveConfig(workSettings(),cfg)) {
+      QMessageBox::warning(panel,tr("应用约束"),error.isEmpty()?tr("工程约束保存失败"):error);
+      return;
+    }
+    if (old!=tunnel_route::configBytes(cfg)) invalidateTunnelRouteCandidates();
+    publish();
+    emit tunnelSectionChanged();
+    refreshTunnelDevices();
+    renderTunnelMap();
+  });
+  return panel;
 }
 
 void AppWindow::invalidateTunnelRouteCandidates()
@@ -123,6 +210,8 @@ void AppWindow::invalidateTunnelRouteCandidates()
 struct AppWindow::TunnelRouteState {
   tunnel_route::Config config;
   tunnel_route::Decisions decisions;
+  tunnel_route::Samples samples;
+  tunnel_geometry::Section base;
   tunnel_geometry::Section current;
   QString last;
 };
@@ -131,8 +220,8 @@ AppWindow::TunnelRouteState AppWindow::tunnelRouteState(const QString& target,co
 {
   TunnelRouteState state;
   state.config=tunnel_route::loadConfig(workSettings());
-  const auto base=tunnelSection(target);
-  tunnel_route::Samples samples;
+  state.base=tunnelSection(target);
+  auto& samples=state.samples;
   for (auto it=tunnelDevices_.cbegin();it!=tunnelDevices_.cend();++it) {
     if (it.key()==target || !it->confirmed || it->positionExpired ||
         tunnelConflictingKeys_.contains(it.key()) || tunnelDuplicateUuidKeys_.contains(it.key())) continue;
@@ -140,7 +229,11 @@ AppWindow::TunnelRouteState AppWindow::tunnelRouteState(const QString& target,co
     if (!initial && it->role!=TunnelRole::AdvancingAnchor) continue;
     // Keep the unconstrained observation for trend analysis after applying a snap.
     QPointF point=it->position;
-    if (!initial && !it->remeasured.batch.isEmpty() && it->optimizationBatch==it->remeasured.batch &&
+    const auto history=it->survey["history_constraints"].toObject();
+    if (!initial && !it->history.batch.isEmpty() && it->optimizationBatch==it->history.batch &&
+        history.contains("free_x_m") && history.contains("free_y_m")) {
+      point={history["free_x_m"].toDouble(),history["free_y_m"].toDouble()};
+    } else if (!initial && !it->remeasured.batch.isEmpty() && it->optimizationBatch==it->remeasured.batch &&
         it->liveSurvey.contains("free_x_m") && it->liveSurvey.contains("free_y_m")) {
       point={it->liveSurvey["free_x_m"].toDouble(),it->liveSurvey["free_y_m"].toDouble()};
     } else if (!initial && it->optimizationBatch.isEmpty() && it->survey.contains("raw_x_m") &&
@@ -155,9 +248,11 @@ AppWindow::TunnelRouteState AppWindow::tunnelRouteState(const QString& target,co
     // The pre-ranging call only selects the segment. It never commits a point.
     samples[target]={raw ? *raw : d.position,d.routeSide,false};
   }
-  state.decisions=tunnel_route::analyze(state.config,base,samples);
+  state.decisions=tunnel_route::analyze(state.config,state.base,samples);
   const auto key=target.isEmpty()?state.last:target;
-  state.current=state.decisions.contains(key)?state.decisions.value(key).section:tunnel_geometry::Section(base);
+  state.current=state.decisions.contains(key)?state.decisions.value(key).section:state.base;
+  if (target.isEmpty() && state.base.mode=="bend" &&
+      state.last.right(6)<state.base.from.right(6)) state.current=state.base;
   return state;
 }
 
@@ -170,7 +265,11 @@ QString AppWindow::tunnelRouteSummary() const
     if (turn.enabled && turn.start.right(6)>state.last.right(6)) { next=turn.start.right(6); break; }
   const auto label=section.mode=="bend" ? tr("弯段") :
       section.mode=="manual" ? tr("直段") : tr("入口直段");
-  return tr("%1 · %2°").arg(label).arg(section.heading,0,'f',1)+
+  auto actual=state.decisions.value(state.last);
+  if (actual.section.id!=section.id) actual={};
+  actual.section=section;
+  const auto status=actual.status(state.config);
+  return status+" · "+tr("%1 · %2°").arg(label).arg(section.heading,0,'f',1)+
       (next.isEmpty() ? QString() : tr(" · 下个拐点 %1").arg(next));
 }
 
@@ -192,7 +291,11 @@ void AppWindow::setTunnelSection(const QString& mode,double heading,const QStrin
     for (auto it=tunnelDevices_.cbegin();it!=tunnelDevices_.cend();++it)
       if (it->role==TunnelRole::AdvancingAnchor && it.key().right(6)>latest &&
           (boundary.isEmpty() || it.key().right(6)<boundary.right(6))) boundary=it.key();
-    if (boundary.isEmpty()) boundary=latest;
+    if (boundary.isEmpty() && !latest.isEmpty()) {
+      bool ok=false;
+      const int id=latest.toInt(&ok);
+      boundary=ok && id<999999 ? QString("%1").arg(id+1,6,10,QChar('0')) : latest;
+    }
   }
   cfg.setValue("section/from",boundary);
   cfg.setValue("section/mode",mode);
@@ -281,9 +384,6 @@ void AppWindow::configureTunnelSection()
         (QPointF::dotProduct(lines[1].centre-lines[0].centre,QPointF(sum.y(),-sum.x()))<=0 ||
          QPointF::dotProduct(lines[0].tangent,lines[1].tangent)<0.95)) {
       rejectLine(tr("请检查左右侧顺序，并选取同一直段上的参考站。"));return;
-    }
-    if ((!lines[0].valid || !lines[1].valid) && cfg.value("Fusion/width",0).toDouble()<=0) {
-      rejectLine(tr("仅选择一侧时，请先应用两侧基站线之间的宽度。"));return;
     }
     setTunnelSection("manual",qRadiansToDegrees(std::atan2(sum.x(),sum.y())),keys[0],keys[1]);
     dlg.accept();

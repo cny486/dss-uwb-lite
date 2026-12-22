@@ -167,12 +167,20 @@ void solveComponent(const QStringList& keys, const QMap<QString,Station>& statio
         for (const auto& key : keys) results[key].reason = reason;
     };
     if (anchors.isEmpty() || ranges.size()<columns) {reject(QStringLiteral("连接或独立测距不足"));return;}
+    QVector<Variable> bands;
+    for (const auto& v:variables)
+        if (stations[v.key].band.weight>0) bands.append(v);
     const auto residual = [&](const QMap<QString,QPointF>& p) {
-        Eigen::VectorXd r(ranges.size());
+        Eigen::VectorXd r(ranges.size()+bands.size());
         for (int i=0;i<ranges.size();++i) {
             const auto& e=ranges[i];
             const auto delta=p[e.target]-p[e.reference];
             r(i)=std::hypot(delta.x(),delta.y(),stations[e.target].height-stations[e.reference].height)-e.distance;
+        }
+        int row=ranges.size();
+        for (const auto& v:bands) {
+            const auto& band=stations[v.key].band;
+            r(row++)=band.weight*band.excess(p[v.key]);
         }
         return r;
     };
@@ -182,7 +190,7 @@ void solveComponent(const QStringList& keys, const QMap<QString,Station>& statio
     for (int i=0;i<variables.size();++i) byKey.insert(variables[i].key,i);
     bool converged=false;
     for (int iteration=0;iteration<150;++iteration) {
-        Eigen::MatrixXd j=Eigen::MatrixXd::Zero(ranges.size(),columns);
+        Eigen::MatrixXd j=Eigen::MatrixXd::Zero(errors.size(),columns);
         for (int i=0;i<ranges.size();++i) {
             const auto& e=ranges[i];
             const auto delta=points[e.target]-points[e.reference];
@@ -196,6 +204,14 @@ void solveComponent(const QStringList& keys, const QMap<QString,Station>& statio
                     j(i,v.column+k)=sign*QPointF::dotProduct(delta,v.axes[k])/length;
             }
         }
+        int row=ranges.size();
+        for (const auto& v:bands) {
+            const auto& band=stations[v.key].band;
+            if (errors(row)!=0)
+                for (int k=0;k<v.axes.size();++k)
+                    j(row,v.column+k)=band.weight*QPointF::dotProduct(band.gradient,v.axes[k]);
+            ++row;
+        }
         Eigen::ColPivHouseholderQR<Eigen::MatrixXd> qr(j);
         qr.setThreshold(1e-5);
         if (qr.rank()!=columns) {reject(QStringLiteral("测距网络几何约束不足"));return;}
@@ -204,7 +220,7 @@ void solveComponent(const QStringList& keys, const QMap<QString,Station>& statio
         const double maxStep=step.lpNorm<Eigen::Infinity>();
         if (iterations) {
             iterations->append(QJsonObject{{"component",keys.first()},{"iteration",iteration+1},
-                {"max_step_m",maxStep},{"rmse_m",std::sqrt(errors.squaredNorm()/ranges.size())},
+                {"max_step_m",maxStep},{"rmse_m",std::sqrt(errors.head(ranges.size()).squaredNorm()/ranges.size())},
                 {"converged",maxStep<1e-6}});
         }
         if (maxStep<1e-6) {converged=true;break;}

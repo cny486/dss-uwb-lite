@@ -80,22 +80,6 @@ void recoverSurveys(const QString& root,const QString& project,const QMap<QStrin
            std::abs(run["candidate_ms"].toInteger()-node.fixedAt)>1000 || QLineF(pos,node.first).length()>1e-6) continue;
         run["original_x"]=pos.x();run["original_y"]=pos.y();
         run["used_wall"]=e["used_wall"];
-        if(run["used_wall"].toBool()) {
-          // A saved wall anchor may not have participated in ranging.
-          // Recover its geometry only from a contemporaneous observation.
-          QMap<QString,QPointF> points;
-          for(const auto& v:run["observations"].toArray()){
-            const auto o=v.toObject();
-            points[o["station"].toString()]={o["anchor_x_m"].toDouble(),o["anchor_y_m"].toDouble()};
-          }
-          QStringList refs;
-          for(const auto& v:run["wall_refs"].toArray()) refs<<v.toString();
-          const double a=qDegreesToRadians(run["heading_deg"].toDouble());
-          const double tolerance=std::clamp(run["max_rmse_m"].toDouble(0.5),0.05,0.5);
-          const auto line=fitSide(refs,points,{std::sin(a),std::cos(a)},tolerance);
-          if(!line.valid) continue;
-          run["line_dx"]=line.tangent.x();run["line_dy"]=line.tangent.y();
-        }
         surveys[key]=run;
       }
     }
@@ -112,6 +96,7 @@ NetworkPreview previewNetwork(const QString& root,const QString& project,const Q
   recoverSurveys(root,project,nodes,preview.surveys);
   QMap<QString,tunnel_network::Station> stations;
   QVector<tunnel_network::Range> ranges;
+  QMap<QString,QMap<int,QSet<QString>>> qualified;
   for(auto it=nodes.cbegin();it!=nodes.cend();++it) {
     const auto s=preview.surveys.value(it.key());
     if(it->initial) {stations[it.key()]={it->current,{},it->height,true};continue;}
@@ -145,9 +130,27 @@ NetworkPreview previewNetwork(const QString& root,const QString& project,const Q
     if(std::any_of(accepted.cbegin(),accepted.cend(),[&peers](int round){return peers.value(round).size()<3;})) {
       preview.skipped[it.key()]=QObject::tr("合格轮次中有一轮的有效参考站不足 3 个");continue;
     }
-    stations[it.key()]={{s["original_x"].toDouble(),s["original_y"].toDouble()},{},it->height,false};
+    stations[it.key()]={{s["raw_x_m"].toDouble(s["original_x"].toDouble()),
+                         s["raw_y_m"].toDouble(s["original_y"].toDouble())},{},it->height,false};
+    qualified.insert(it.key(),peers);
     ranges+=used;
   }
+  // A skipped reference cannot supply one of the three required ranges.
+  bool removed;
+  do {
+    removed=false;
+    for (auto it=stations.begin();it!=stations.end();) {
+      if (it->fixed) { ++it; continue; }
+      const auto key=it.key();
+      const auto& groups=qualified[key];
+      if (std::all_of(groups.cbegin(),groups.cend(),[&](const auto& group){
+        return std::count_if(group.cbegin(),group.cend(),[&](const auto& ref){return stations.contains(ref);})>=3;
+      })) { ++it; continue; }
+      preview.skipped[key]=QObject::tr("跳过缺记录的参考站后，有效参考不足 3 个");
+      it=stations.erase(it);
+      removed=true;
+    }
+  } while (removed);
   preview.results=tunnel_network::optimize(stations,ranges,limit,&preview.iterations,true);
   tunnel_route::refine(preview,stations,ranges,limit,base,route,sides);
   return preview;
@@ -203,7 +206,7 @@ void AppWindow::optimizeTunnelNetwork(bool remeasure)
   });
   NetworkMeasurement field;
   field.epoch=projectEpoch_;
-  field.section=tunnelSection({},remeasure);
+  field.section=tunnelSection({},true);
   field.route=tunnel_route::loadConfig(workSettings());
   QStringList members;
   for (auto it=tunnelDevices_.cbegin();it!=tunnelDevices_.cend();++it)
@@ -214,9 +217,14 @@ void AppWindow::optimizeTunnelNetwork(bool remeasure)
   const auto missingTurns=tunnel_route::settings::missingStations(field.route,members);
   field.freeCoordinates=true;
   const auto routeBytes=QSettings(workSettings(),QSettings::IniFormat).value(tunnel_route::settings::configKey).toByteArray();
-  for (auto it=nodes.cbegin();it!=nodes.cend();++it)
-    field.sides[it.key()]=tunnelDevices_.value(it.key()).routeSide;
-  QJsonObject start{{"stations",nodes.size()},{"max_rmse_m",limit}};
+  tunnel_route::Sides savedSides;
+  for (auto it=nodes.cbegin();it!=nodes.cend();++it) {
+    savedSides[it.key()]=tunnelDevices_.value(it.key()).routeSide;
+    field.sides[it.key()]=(!remeasure && (tunnelDevices_.value(it.key()).positionExpired ||
+        tunnelConflictingKeys_.contains(it.key()) || tunnelDuplicateUuidKeys_.contains(it.key())))
+        ? int(tunnel_route::Unassigned) : savedSides.value(it.key());
+  }
+  QJsonObject start{{"constraint_mode",field.route.modeName()},{"stations",nodes.size()},{"max_rmse_m",limit}};
   if (remeasure) {
     networkStatus_.clear();
     field.limit=limit;
@@ -273,7 +281,7 @@ void AppWindow::optimizeTunnelNetwork(bool remeasure)
   auto* status=new QLabel(remeasure ? tr("正在筛选本次实测距离并联合优化…") : tr("正在读取工程测距并联合优化…"));
   status->setWordWrap(true);
   layout->addWidget(status);
-  auto* table=makeTable(&dialog,{tr("推进基站"),remeasure ? tr("原坐标 / 新站初算 (m)") : tr("历史起算坐标 (m)"),
+  auto* table=makeTable(&dialog,{tr("推进基站"),remeasure ? tr("原坐标 / 新站初算 (m)") : tr("原工程坐标 (m)"),
       tr("优化坐标 (m)"),tr("位移 (m)"),remeasure ? tr("本批初算 → 优化 RMSE (m)") : tr("RMSE 前 → 后 (m)"),tr("结果")});
   layout->addWidget(table);
   auto* buttons=new QDialogButtonBox(QDialogButtonBox::Cancel);
@@ -303,7 +311,7 @@ void AppWindow::optimizeTunnelNetwork(bool remeasure)
       const bool firstFix=!it->confirmed;
       const bool hasSeed=remeasure && preview.firstReferences.contains(it.key());
       const QPointF seed(s["original_x"].toDouble(it->first.x()),s["original_y"].toDouble(it->first.y()));
-      const QPointF original=remeasure && !firstFix ? it->current : seed;
+      const QPointF original=firstFix ? seed : it->current;
       const auto review=preview.review.value(it.key());
       const double shift=QLineF(original,r.position).length();
       QString reason=preview.skipped.value(it.key(),r.reason);
@@ -315,7 +323,7 @@ void AppWindow::optimizeTunnelNetwork(bool remeasure)
       if (r.accepted && !local["mode"].toString().isEmpty()) {
         const QString part=local["mode"]=="bend" ? tr("弯段") : tr("直段");
         const QString wall=side==0 ? tr("左侧") : side==1 ? tr("右侧") : tr("侧别待定");
-        reason=part+" · "+wall+(local["used_wall"].toBool()?tr(" · 贴线") : tr(" · 自由点"))+" · "+reason;
+        reason=part+" · "+wall+" · "+local["constraint_status"].toString()+" · "+reason;
       }
       const QStringList cells{it.key(),firstFix && !hasSeed ? tr("待定位") : xy(original),r.accepted?xy(r.position):QStringLiteral("—"),
         r.accepted ? QString::number(shift,'f',3) : QStringLiteral("—"),
@@ -367,14 +375,24 @@ void AppWindow::optimizeTunnelNetwork(bool remeasure)
         ++acceptedCount;
         if (firstFix) ++newCount;
         record["x_m"]=r.position.x(); record["y_m"]=r.position.y();
-        for (const auto& name:{"route_side","side_override","used_wall","mode","heading_deg","free_x_m","free_y_m","deviation_m"})
+        for (const auto& name:{"route_side","side_override","used_wall","mode","heading_deg","free_x_m","free_y_m","deviation_m",
+                              "constraint_mode","constraint_status","free_rmse_m","candidate_x_m","candidate_y_m",
+                              "candidate_rmse_m","candidate_wall","used_width","width_before_m","width_after_m","fallback"})
           if (local.contains(name)) record[name]=local.value(name);
         record["route_section"]=local["section"];
         QString details=table->item(row,5)->toolTip();
+        details+=tr("\n自由解 %1 m · 残差 %2 m\n约束候选 %3 m · 残差 %4 m")
+            .arg(xy({local["free_x_m"].toDouble(),local["free_y_m"].toDouble()}))
+            .arg(local["free_rmse_m"].toDouble(),0,'f',3)
+            .arg(xy({local["candidate_x_m"].toDouble(),local["candidate_y_m"].toDouble()}))
+            .arg(local["candidate_rmse_m"].toDouble(),0,'f',3);
+        if (local.contains("width_before_m"))
+          details+=tr("\n局部宽度 %1 → %2 m").arg(local["width_before_m"].toDouble(),0,'f',3)
+              .arg(local["width_after_m"].toDouble(),0,'f',3);
         if (local["wall_fallback"].toBool()) {
           ++fallbackCount;
           record["wall_fallback"]=true;
-          details+=tr("\n联合贴线复核未通过，整组保留自由坐标。");
+          details+=tr("\n联合约束复核未通过，整组保留自由坐标。");
         }
         if (local.contains("deviation_m"))
           details+=tr("\n贴线前横向偏差 %1 m").arg(local["deviation_m"].toDouble(),0,'f',3);
@@ -404,7 +422,7 @@ void AppWindow::optimizeTunnelNetwork(bool remeasure)
       refreshTunnelDevices();
     }
     table->horizontalHeader()->setStretchLastSection(true);
-    QString summary=tr("共 %1 个推进站，可应用 %2 个。").arg(table->rowCount()).arg(acceptedCount);
+    QString summary=field.route.modeName()+" · "+tr("共 %1 个推进站，可应用 %2 个。").arg(table->rowCount()).arg(acceptedCount);
     if (newCount>0) summary+=tr("应用后自动确认 %1 个新站。").arg(newCount);
     if (remeasure && acceptedCount>newCount)
       summary+=tr("\n本批独立计算，应用后将更新 %1 台已确认站。位移按原工程坐标计算，新站按本批初算点计算。")
@@ -413,7 +431,7 @@ void AppWindow::optimizeTunnelNetwork(bool remeasure)
     if (!mirrorStation.isEmpty())
       summary+=tr("\n镜像风险最大的是 %1 站，两组候选相距 %2 m。无法确认方向时请取消，增加跨侧测距后重测。")
           .arg(mirrorStation.right(6)).arg(largestMirrorGap,0,'f',2);
-    if (fallbackCount) summary+=tr("\n联合贴线复核未通过，%1 台候选保留自由坐标。").arg(fallbackCount);
+    if (fallbackCount) summary+=tr("\n联合约束复核未通过，%1 台候选保留自由坐标。").arg(fallbackCount);
     if (!missingTurns.isEmpty())
       summary+=tr("\n推进站列表缺少拐点关联站 %1，仍按原编号分段。请核对「定位操作 → 拐点管理」。")
           .arg(missingTurns.join("、"));
@@ -439,7 +457,7 @@ void AppWindow::optimizeTunnelNetwork(bool remeasure)
     tunnelStatus_->setText(title+tr(" · ")+status->text());
     apply->setEnabled(acceptedCount>0);
     // Replacing confirmed positions or reviewing a possible reflection requires a click.
-    if (remeasure && missingTurns.isEmpty() && !field.routeChanged && preview.autoApply(nodes)) dialog.accept();
+    if (remeasure && !field.route.previewPending && missingTurns.isEmpty() && !field.routeChanged && preview.autoApply(nodes)) dialog.accept();
   });
   if (remeasure) {
     watcher.setFuture(QtConcurrent::run([field]{
@@ -498,7 +516,7 @@ void AppWindow::optimizeTunnelNetwork(bool remeasure)
     const auto expectedRole=it->initial ? TunnelRole::InitialAnchor : TunnelRole::AdvancingAnchor;
     if (d.confirmed!=it->confirmed || d.position!=it->current || d.height!=it->height ||
         d.fixedAtMs!=it->fixedAt || unavailable || d.role!=expectedRole ||
-        d.routeSide!=field.sides.value(it.key(),-1)) {
+        d.routeSide!=savedSides.value(it.key(),-1)) {
       log("network_cancelled",{{"reason","station_changed"},{"target",it.key()}});
       QMessageBox::information(this,title,tr("基站 %1 已变更或位置过期，请重新计算。").arg(it.key()));
       return;
@@ -529,10 +547,13 @@ void AppWindow::optimizeTunnelNetwork(bool remeasure)
       }
     } else {
       d.history={batch,it->position};
+      d.survey["history_constraints"]=preview.liveSurveys.value(it.key());
     }
   }
-  const auto staged=field.routeChanged ? tunnel_route::configBytes(field.route) : QByteArray();
-  if ((field.routeChanged && staged.isEmpty()) || !saveTunnelDevices(staged)) {
+  const bool saveRoute=field.routeChanged || field.route.previewPending;
+  field.route.previewPending=false;
+  const auto staged=saveRoute ? tunnel_route::configBytes(field.route) : QByteArray();
+  if ((saveRoute && staged.isEmpty()) || !saveTunnelDevices(staged)) {
     tunnelDevices_=previous;
     log("network_cancelled",{{"reason","save_failed"}});
     QMessageBox::warning(this,title,tr("工程保存失败"));

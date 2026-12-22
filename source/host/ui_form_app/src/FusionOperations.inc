@@ -260,14 +260,8 @@ void AppWindow::installFusionOperations() {
   auto* ops=view->findChild<QVBoxLayout*>("advancingStationControls");
   auto* apply=view->findChild<QPushButton*>("applyConstraint");
   auto* row=qobject_cast<QHBoxLayout*>(apply->parentWidget()->layout()->itemAt(1)->layout());
-  auto* width=new QDoubleSpinBox; width->setObjectName("fusionPanelWidth");width->setRange(0,500);width->setSingleStep(0.1);
-  QSettings cfg(workSettings(),QSettings::IniFormat);width->setValue(cfg.value("Fusion/width",0).toDouble());
-  row->insertWidget(0,new QLabel(tr("约束宽度 (m)")));row->insertWidget(1,width);
-  connect(apply,&QPushButton::clicked,this,[this,width]{
-    QSettings(workSettings(),QSettings::IniFormat).setValue("Fusion/width",width->value());
-    if(auto* box=findChild<QDoubleSpinBox*>("fusionSettingsWidth"))box->setValue(width->value());
-  });
-  width->setFixedWidth(std::max(width->sizeHint().width(), view->findChild<QDoubleSpinBox*>("constraintSigma")->width()));
+  auto* controls=tunnelConstraints(apply);
+  row->insertWidget(0,controls);
   auto* project=new QPushButton(tr("自由模式"));project->setObjectName("projectShortcut");row->addWidget(project);
   connect(project,&QPushButton::clicked,this,[this]{if(auto* page=tunnelTabs_->findChild<QWidget*>("fusionScanPage"))tunnelTabs_->setCurrentWidget(page);});
   project->hide();
@@ -398,8 +392,7 @@ void AppWindow::installFusionOperations() {
   };
   connect(clearMap, &QPushButton::clicked, this, [setMapCleared] { setMapCleared(true); });
   auto* restoreMap = menu->addAction(tr("显示全部定位点"), this, [setMapCleared] { setMapCleared(false); });
-  auto refreshSection = [this,sectionLabel,manageTurns,width] {
-    QSettings cfg(workSettings(),QSettings::IniFormat);
+  auto refreshSection = [this,sectionLabel,manageTurns] {
     sectionLabel->setText(tunnelRouteSummary());
     const auto config=tunnel_route::loadConfig(workSettings());
     const auto enabled=std::count_if(config.turns.cbegin(),config.turns.cend(),
@@ -407,7 +400,6 @@ void AppWindow::installFusionOperations() {
     manageTurns->setText(tr("拐点管理（%1）").arg(enabled));
     manageTurns->setToolTip(tr("共 %1 个拐点，已启用 %2 个。可设置转向、出弯站和偏差阈值。")
                             .arg(config.turns.size()).arg(enabled));
-    width->setValue(cfg.value("Fusion/width",0).toDouble());
   };
   connect(this,&AppWindow::workspaceChanged,sectionLabel,refreshSection);
   connect(this,&AppWindow::tunnelSectionChanged,sectionLabel,refreshSection);

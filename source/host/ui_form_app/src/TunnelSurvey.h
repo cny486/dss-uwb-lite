@@ -16,6 +16,7 @@ struct Section {
   QPointF forward{0,1}, across{1,0};
   SideLine walls[2];
   QString from; // Optional UUID boundary of a manually defined section.
+  QStringList manualKeys[2]; // Identities only. Refit from this batch, never old coordinates.
 
   // Intersect the wall with the cross-section through the measured point.
   // This preserves measured chainage, including global Y at the entrance.
@@ -89,7 +90,7 @@ struct Measurement {
   double limit = 0;
   qint64 fixedMs = 0;
   int rounds = 0;
-  bool freeCoordinates = false;
+  bool freeCoordinates = true;
   qint64 started = 0;
   QMap<QString,QString> skipped;
   QVector<Pair> pairs;

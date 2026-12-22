@@ -388,6 +388,7 @@ private:
 
   void initializeTunnelPages();
   void installFusionOperations();
+  QWidget* tunnelConstraints(QPushButton* apply = nullptr);
   void installFusionStations(class QVBoxLayout*);
   void syncFusionMap();
   void showFusionLocalMap();
@@ -526,6 +527,7 @@ private:
 Q_SIGNALS:
   void workspaceChanged();
   void tunnelSectionChanged();
+  void constraintDraftChanged(bool widthOn, bool lineOn, double width, double tolerance, double snap);
   void remeasureMapActiveChanged(bool active);
 private:
   void installFusionPages();

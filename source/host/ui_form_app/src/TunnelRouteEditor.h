@@ -216,7 +216,7 @@ inline bool editConfig(QWidget* owner,const QStringList& stationKeys,Config& sta
         thresholds->addWidget(input);
         return input;
     };
-    auto* snap=threshold("routeSnap",QStringLiteral("贴线偏差"),draft.snap);
+    thresholds->addWidget(new QLabel(QStringLiteral("贴线偏差 %1 m（在约束区修改）").arg(draft.snap,0,'f',3)));
     auto* alert=threshold("routeAlert",QStringLiteral("暂停阈值"),draft.alert);
     thresholds->addStretch();
     layout->addLayout(thresholds);
@@ -307,7 +307,6 @@ inline bool editConfig(QWidget* owner,const QStringList& stationKeys,Config& sta
     QObject::connect(actions,&QDialogButtonBox::accepted,&dialog,[&] {
         draft.detect=detect->isChecked();
         draft.pause=pause->isChecked();
-        draft.snap=snap->value();
         draft.alert=alert->value();
         Config sorted=draft;
         const auto issue=settings::validate(sorted);

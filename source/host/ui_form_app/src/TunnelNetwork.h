@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include <QJsonArray>
 #include <QMap>
 #include <QPointF>
@@ -7,10 +8,23 @@
 #include <QVector>
 
 namespace tunnel_network {
+// Local transverse distance to the opposite track. Its gradient includes
+// the change of the interpolated boundary with chainage.
+struct WidthBand {
+    QPointF gradient, origin;
+    double lower=0, upper=0, weight=0;
+    QStringList references;
+    double at(QPointF p) const { return QPointF::dotProduct(p-origin,gradient); }
+    double excess(QPointF p) const {
+        const double w=at(p);
+        return w-std::clamp(w,lower,upper);
+    }
+};
 struct Station {
     QPointF original, tangent;
     double height = 0;
     bool fixed = false;
+    WidthBand band;
 };
 struct Range {
     QString target, reference;

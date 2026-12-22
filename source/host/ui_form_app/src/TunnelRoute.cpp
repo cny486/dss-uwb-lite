@@ -209,6 +209,7 @@ struct Bend {
         if (!track.isEmpty()) {
             const auto delta=p.point-track.last().point;
             if (length(delta)<0.25 || dot(delta,s.forward)<0.25*length(delta)) {
+                d.sideConflict=true;
                 warn(d,QStringLiteral("同侧站顺序或间距异常，请复核"));
                 stable.reset();
                 return;
@@ -229,15 +230,18 @@ struct Bend {
             const auto gap=tracks[Right].last().point-tracks[Left].last().point;
             const double span=dot(gap,s.across);
             if (span>2*cfg.snap && std::abs(dot(gap,s.forward))<span) width=span;
-            else if (span<=0) warn(d,QStringLiteral("指定左右首站顺序与前进方向不符"));
+            else if (span<=0) {
+                d.sideConflict=true;
+                warn(d,QStringLiteral("指定左右首站顺序与前进方向不符"));
+            }
         }
         const double angle=turn(startDirection,s.forward);
         if (spec.direction && spec.direction*angle < -10 && std::abs(angle)<175)
             warn(d,QStringLiteral("实测转向与指定方向相反"));
         if (spec.angle && std::abs(angle)>*spec.angle+12)
             warn(d,QStringLiteral("实测转角超过指定角度"));
-        if (spec.radius && (spec.centre || startCentre) && spec.direction) {
-            const auto centre=spec.centre ? *spec.centre : *startCentre;
+        if (spec.radius && spec.centre && spec.direction && width>0) {
+            const auto centre=*spec.centre;
             const auto origin=centre+across(startDirection)*(*spec.radius*spec.direction);
             const double expected=*spec.radius+(p.side==Left?1:-1)*spec.direction*width/2;
             if (std::abs(length(p.point-origin)-expected)>std::max(cfg.alert,0.1 * *spec.radius))
@@ -276,10 +280,165 @@ struct Bend {
         stable=trial.forward;
     }
 };
+// Use a short window on each track, never the new point itself. The
+// orientation comes from measured chords, even inside a marked bend.
+void estimateWidth(const Config& cfg,const Samples& samples,const Decisions& route,
+                   const QString& key,Decision& d)
+{
+    if (!d.widthPause.isEmpty()) return;
+    if (d.side!=Left && d.side!=Right) { d.widthPause="侧别不明"; return; }
+    if (d.sideConflict) {
+        d.widthPause="侧别或顺序冲突"; return;
+    }
+    const auto point=samples.value(key).point;
+    const bool bend=d.section.mode=="bend";
+    const double window=bend ? 12.0 : 30.0;
+    Tracks tracks;
+    for (auto it=samples.cbegin();it!=samples.cend();++it) {
+        if (it.key()==key || !valid(*it) || it->side==Unassigned || length(it->point-point)>window) continue;
+        int side=it->side;
+        if (it->initial) {
+            if (bend || d.section.id.startsWith("exit-")) continue;
+            if (d.section.mode!="entrance" && !d.section.walls[0].anchors.contains(it.key()) &&
+                !d.section.walls[1].anchors.contains(it.key())) continue;
+            if (side==Unknown)
+                for (int s:{Left,Right})
+                    if (d.section.walls[s].valid && !d.section.walls[s].inferred &&
+                        d.section.walls[s].anchors.contains(it.key())) side=s;
+        } else {
+            const auto ref=route.constFind(it.key());
+            if (ref==route.cend() || ref->section.id!=d.section.id || !ref->warning.isEmpty() ||
+                ref->beforeSideStart) continue;
+            side=ref->side;
+        }
+        if (side==Left || side==Right) tracks[side].append({it.key(),it->point,side});
+    }
+    if (tracks[1-d.side].size()<2) { d.widthPause="对侧依据不足"; return; }
+    StripFit fits[2];
+    QStringList refs;
+    for (int s:{Left,Right}) {
+        auto& track=tracks[s];
+        std::stable_sort(track.begin(),track.end(),[&](const auto& a,const auto& b) {
+            return length(a.point-point)<length(b.point-point);
+        });
+        if (track.size()<2) continue;
+        track.resize(std::min<int>(track.size(),bend ? 2 : 4));
+        QVector<QPointF> xy;
+        for (const auto& p:track) { xy.append(p.point); refs.append(p.key); }
+        fits[s]=fitStrip(xy,d.section.forward);
+        if (fits[s].span<0.5 || fits[s].worst>0.20 ||
+            dot(fits[s].forward,d.section.forward)<0.5) { d.widthPause="局部方向不可靠"; return; }
+    }
+    const auto& opposite=fits[1-d.side];
+    const auto& own=fits[d.side];
+    auto forward=opposite.forward;
+    double confidence=0.55;
+    if (own.span>0) {
+        const double agreement=dot(own.forward,opposite.forward);
+        if (agreement<0.94) { d.widthPause="两侧方向不一致"; return; }
+        forward=unit(own.forward+opposite.forward);
+        confidence=1-8*(1-agreement);
+    }
+    const auto normal=across(forward)*(d.side==Right ? 1 : -1);
+    const auto gradient=normal-forward*(dot(normal,opposite.forward)/dot(forward,opposite.forward));
+    double lo=0,hi=0;
+    for (const auto& p:tracks[1-d.side]) {
+        const double along=dot(p.point-opposite.mid,forward);
+        lo=std::min(lo,along); hi=std::max(hi,along);
+    }
+    const double target=dot(point-opposite.mid,forward);
+    const double gap=std::abs(target-std::clamp(target,lo,hi));
+    if (gap>std::min(bend?3.0:10.0,1.5*opposite.span)) { d.widthPause="对侧外推过远"; return; }
+    if (dot(point-opposite.mid,gradient)<=0 ||
+        std::any_of(tracks[d.side].cbegin(),tracks[d.side].cend(),[&](const auto& p){
+            return dot(p.point-opposite.mid,gradient)<=0;
+        })) { d.widthPause="左右交叉"; return; }
+    d.band={gradient,opposite.mid,cfg.width-cfg.tolerance,cfg.width+cfg.tolerance,
+            confidence/(1+gap/opposite.span+4*opposite.worst),refs};
+}
 } // namespace
 
-Decisions analyze(const Config& cfg,const Section& base,const Samples& samples)
+bool Decision::canSnap(const Config& cfg) const
 {
+    if (!cfg.lineEnabled || section.mode=="bend" || !hasDeviation || !warning.isEmpty() ||
+        (side!=Left && side!=Right) || std::abs(deviation)>cfg.snap) return false;
+    const auto& wall=section.walls[side];
+    return wall.valid && !wall.inferred && wall.anchors.size()>=2;
+}
+
+QString Decision::status(const Config& cfg) const
+{
+    QStringList parts;
+    if (cfg.widthEnabled)
+        parts << (band.weight>0 ? QStringLiteral("宽度约束") :
+            QStringLiteral("宽度约束暂停 · ")+(widthPause.isEmpty()?QStringLiteral("依据不足"):widthPause));
+    if (cfg.lineEnabled) {
+        if (section.mode=="bend") parts << QStringLiteral("直线约束已暂停 · 弯段");
+        else if (canSnap(cfg)) parts << QStringLiteral("直线约束");
+        else parts << (hasDeviation ? QStringLiteral("直线约束暂停 · 偏差或方向异常") :
+                                      QStringLiteral("直线约束暂停 · 侧线或侧别不足"));
+    }
+    if (parts.isEmpty()) parts << cfg.modeName();
+    if (!warning.isEmpty()) parts << warning;
+    return parts.join(" · ");
+}
+
+QString Decision::rejection(QPointF raw,QPointF candidate,bool snapped,double before,double after,double limit) const
+{
+    if (!std::isfinite(after) || after>limit || after>before*1.25+0.05)
+        return QStringLiteral("测距残差超限或明显增大");
+    if (band.weight>0 && (band.at(candidate)<=0 ||
+        (snapped && std::abs(band.excess(candidate))>1e-7) ||
+        std::abs(band.excess(candidate))>std::abs(band.excess(raw))+1e-6))
+        return QStringLiteral("宽度区间与候选坐标冲突");
+    return {};
+}
+
+QJsonObject Decision::record(const Config& cfg,QPointF raw,QPointF candidate,bool snapped,
+                             double before,double after,const QString& fallback) const
+{
+    QJsonObject r{{"constraint_mode",cfg.modeName()},{"constraint_status",status(cfg)},
+                  {"free_x_m",raw.x()},{"free_y_m",raw.y()},{"free_rmse_m",before},
+                  {"candidate_x_m",candidate.x()},{"candidate_y_m",candidate.y()},
+                  {"candidate_rmse_m",after},{"correction_m",length(candidate-raw)},
+                  {"candidate_wall",snapped},{"fallback",fallback},
+                  {"used_width",band.weight>0 && fallback.isEmpty()}};
+    if (band.weight>0) {
+        r["width_before_m"]=band.at(raw);
+        r["width_after_m"]=band.at(candidate);
+        r["width_min_m"]=band.lower;
+        r["width_max_m"]=band.upper;
+        r["width_refs"]=QJsonArray::fromStringList(band.references);
+    }
+    return r;
+}
+
+Decisions analyze(const Config& cfg,const Section& input,const Samples& samples)
+{
+    Section base=input;
+    for (auto& wall:base.walls) if (wall.inferred) wall={};
+    if (base.mode=="manual" && (!base.manualKeys[0].isEmpty() || !base.manualKeys[1].isEmpty())) {
+        QPointF sum;
+        for (int side:{Left,Right}) {
+            QVector<QPointF> points;
+            QStringList keys;
+            for (const auto& key:base.manualKeys[side]) {
+                const auto ref=samples.constFind(key);
+                if (ref==samples.cend() || !valid(*ref) ||
+                    (ref->side!=Unknown && ref->side!=side)) continue;
+                points.append(ref->point);
+                keys.append(key);
+            }
+            const auto fit=fitStrip(points,directionOf(base.heading));
+            if (fit.span<std::max(0.5,2*cfg.snap) || fit.worst>std::min(0.5,cfg.snap) ||
+                dot(fit.forward,directionOf(base.heading))<0.7071) continue;
+            base.walls[side]={fit.mid,fit.forward,keys,true,false};
+            sum+=fit.forward;
+        }
+        if (!sum.isNull()) orient(base,unit(sum));
+        if (paired(base) && dot(base.walls[0].tangent,base.walls[1].tangent)<0.95)
+            for (auto& wall:base.walls) wall={};
+    }
     Track pending,ordered;
     QSet<QString> held;
     for (auto it=samples.cbegin();it!=samples.cend();++it) {
@@ -325,7 +484,11 @@ Decisions analyze(const Config& cfg,const Section& base,const Samples& samples)
         d.side=station.side;
         if (manualPending && key>=serial(base.from)) {
             manualPending=false;
-            while (next<indices.size() && serial(cfg.turns[indices[next]].start)<=serial(base.from)) ++next;
+            while (next<indices.size()) {
+                const auto start=serial(cfg.turns[indices[next]].start);
+                if (start>serial(base.from) || (base.mode=="bend" && start==serial(base.from))) break;
+                ++next;
+            }
             current=-1;
             active=base;
             bend=Bend{};
@@ -396,7 +559,10 @@ Decisions analyze(const Config& cfg,const Section& base,const Samples& samples)
         if (entering) {
             const int first=key==serial(spec.left)?Left:key==serial(spec.right)?Right:Unknown;
             if (first!=Unknown) {
-                if (d.side!=Unknown && d.side!=first) warn(d,QStringLiteral("站点侧别与指定首站冲突"));
+                if (d.side!=Unknown && d.side!=first) {
+                    d.sideConflict=true;
+                    warn(d,QStringLiteral("站点侧别与指定首站冲突"));
+                }
                 else d.side=first;
             }
             if (d.side==Unknown) d.side=bend.classifyPoint(point,active,cfg.snap);
@@ -423,6 +589,7 @@ Decisions analyze(const Config& cfg,const Section& base,const Samples& samples)
                             Decision local;
                             bend.observe({station.key,point,d.side},active,Turn{},local,cfg);
                             d.section=active;
+                            d.sideConflict=local.sideConflict;
                             if (!local.warning.isEmpty()) warn(d,local.warning);
                         }
                     }
@@ -433,13 +600,19 @@ Decisions analyze(const Config& cfg,const Section& base,const Samples& samples)
                 }
             }
             const auto& s=d.section;
+            if (!paired(s) && d.side!=Unknown && s.walls[d.side].valid && !s.walls[d.side].inferred) {
+                d.hasDeviation=true;
+                d.deviation=dot(point-s.project(d.side,point),s.across);
+            }
             if (paired(s) && widthAt(s,point)>0) {
                 const double dl=dot(point-s.project(Left,point),s.across);
                 const double dr=dot(point-s.project(Right,point),s.across);
                 const auto inferred=classify(dl,dr,cfg.snap);
                 if (d.side==Unknown) d.side=inferred;
-                else if (inferred!=Unknown && inferred!=d.side)
+                else if (inferred!=Unknown && inferred!=d.side) {
+                    d.sideConflict=true;
                     warn(d,QStringLiteral("人工侧别与测距位置不一致，请复核"));
+                }
                 if (d.side!=Unknown) {
                     d.hasDeviation=true;
                     d.deviation=d.side==Left?dl:dr;
@@ -457,8 +630,21 @@ Decisions analyze(const Config& cfg,const Section& base,const Samples& samples)
                 } else priorDeviation={};
             } else priorDeviation={};
         }
+        if (active.mode=="bend") {
+            // A staggered side starter may still use the old side label,
+            // never the old projection or its width references.
+            d.hasDeviation=false;
+            if (!entering) {
+                d.section=active;
+                d.beforeSideStart=true;
+                d.widthPause=QStringLiteral("尚未到达本侧首站");
+            }
+        }
         out.insert(station.key,d);
     }
+    if (cfg.widthEnabled && cfg.width>cfg.tolerance && cfg.tolerance>=0)
+        for (auto it=out.begin();it!=out.end();++it)
+            estimateWidth(cfg,samples,out,it.key(),it.value());
     return out;
 }
 

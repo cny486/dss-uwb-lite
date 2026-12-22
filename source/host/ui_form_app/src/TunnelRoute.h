@@ -18,6 +18,12 @@ struct Config {
     bool detect=true, pause=true;
     double snap=0.5, alert=1.0;
     QVector<Turn> turns;
+    bool widthEnabled=false, lineEnabled=false, previewPending=false;
+    double width=0, tolerance=0;
+    QString modeName() const {
+        if (widthEnabled) return lineEnabled ? QStringLiteral("宽度约束 + 直线约束") : QStringLiteral("宽度约束");
+        return lineEnabled ? QStringLiteral("直线约束") : QStringLiteral("自由定位");
+    }
 };
 struct Sample {
     QPointF point;
@@ -30,6 +36,14 @@ struct Decision {
     double deviation=0; // signed transverse distance to own side
     bool hasDeviation=false, trend=false, suspect=false, exitReady=false;
     QString suggestedStart, warning;
+    tunnel_network::WidthBand band;
+    QString widthPause;
+    bool sideConflict=false, beforeSideStart=false;
+    QString status(const Config& cfg) const;
+    bool canSnap(const Config& cfg) const;
+    QString rejection(QPointF raw,QPointF candidate,bool snapped,double before,double after,double limit) const;
+    QJsonObject record(const Config& cfg,QPointF raw,QPointF candidate,bool snapped,
+                       double before,double after,const QString& fallback) const;
 };
 using Samples=QMap<QString, Sample>;
 using Decisions=QMap<QString, Decision>;

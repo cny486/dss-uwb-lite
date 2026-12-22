@@ -175,7 +175,7 @@ void testBends() {
     second.direction=-1;
     cfg.turns.prepend(second);
     result=analyze(cfg,entrance(),samples);
-    check(result[id(120)].section.mode=="manual" && result[id(121)].section.mode=="bend" &&
+    check(result[id(120)].section.mode=="bend" && !result[id(120)].hasDeviation && result[id(121)].section.mode=="bend" &&
           result[id(121)].turn==0 && result[id(121)].side==Left,"side-specific starts for second turn");
     cfg.turns[0].enabled=false;
     check(analyze(cfg,entrance(),samples)[id(122)].section.mode=="manual","disabled second turn");

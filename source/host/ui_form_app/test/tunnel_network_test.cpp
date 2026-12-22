@@ -251,25 +251,36 @@ void testRouteFit()
     m.section.mode=m.section.id="entrance";
     m.section.walls[0]={{0,0},{0,1},{"A","C"},true};
     m.section.walls[1]={{4,0},{0,1},{"B","D"},true};
-    const auto straight=solveLive(m,{},{});
+    Config line;
+    line.lineEnabled=true;
+    const auto free=solveLive(m,{},{});
+    check(!free.liveSurveys["P"]["used_wall"].toBool() &&
+          std::abs(free.results["P"].position.x()-3.81)<1e-5,"default free despite walls");
+    const auto rejected=solveLive(m,line,{});
+    check(rejected.liveSurveys["P"]["wall_fallback"].toBool(),"reject degraded residual");
+    m=survey({3.97,4.5});
+    m.section.mode=m.section.id="entrance";
+    m.section.walls[0]={{0,0},{0,1},{"A","C"},true};
+    m.section.walls[1]={{4,0},{0,1},{"B","D"},true};
+    const auto straight=solveLive(m,line,{});
     const auto live=straight.liveSurveys.value("P");
-    check(live["used_wall"].toBool() && std::abs(live["free_x_m"].toDouble()-3.81)<1e-5 &&
+    check(live["used_wall"].toBool() && std::abs(live["free_x_m"].toDouble()-3.97)<1e-5 &&
           std::abs(straight.results["P"].position.x()-4)<1e-6 &&
           straight.firstReferences["P"].contains("D"),"free point recorded before valid snap");
-    Config narrow;
-    narrow.snap=0.1;
+    Config narrow=line;
+    narrow.snap=0.01;
     auto kept=solveLive(m,narrow,{});
     check(!kept.liveSurveys["P"]["used_wall"].toBool() &&
-          std::abs(kept.results["P"].position.x()-3.81)<1e-5,"snap tolerance independent of RMSE");
-    const auto held=solveLive(m,{},{{"P",Unassigned}});
+          std::abs(kept.results["P"].position.x()-3.97)<1e-5,"snap tolerance independent of RMSE");
+    const auto held=solveLive(m,line,{{"P",Unassigned}});
     check(held.results["P"].accepted && !held.liveSurveys["P"]["used_wall"].toBool() &&
           !held.liveSurveys["P"].contains("deviation_m"),"held station retains a free survey");
-    const auto conflict=solveLive(m,{},{{"P",Left}});
+    const auto conflict=solveLive(m,line,{{"P",Left}});
     check(!conflict.autoApply() && conflict.review.contains("P") &&
           !conflict.liveSurveys["P"]["used_wall"].toBool(),"manual side does not bypass distance gate");
     m.nodes["P"]={{4,4},{4,4},0,100,false,true,straight.surveys["P"]};
     m.nodes["P"].survey["line_dy"]=0;
-    Config cfg;
+    Config cfg=line;
     Turn t;
     t.start="P";
     cfg.turns.append(t);
@@ -278,7 +289,7 @@ void testRouteFit()
           !turn.liveSurveys["P"]["used_wall"].toBool() &&
           turn.surveys["P"]["mode"]=="bend" && !turn.surveys["P"].contains("line_dy") &&
           m.nodes["P"].survey.contains("line_dy") && !turn.autoApply(m.nodes) &&
-          std::abs(turn.results["P"].position.x()-3.81)<1e-5,
+          std::abs(turn.results["P"].position.x()-3.97)<1e-5,
           "stale old tangent dropped while original project is untouched");
     auto clean=m;
     clean.section={};
@@ -459,6 +470,7 @@ void testWalls()
 {
     const QPointF target(3.8,5);
     auto m=survey(target);
+    m.freeCoordinates=false; // Exercise the explicit legacy wall-seed path.
     const auto bend=m.solve();
     check(bend.results.value("P").accepted && !bend.surveys.value("P")["used_wall"].toBool() &&
           QLineF(bend.results.value("P").position,target).length()<1e-6,"free point on a bend");
@@ -498,12 +510,12 @@ void testWalls()
 
     m.nodes["P"]={{4,4},{4,4},0,100,false,true,straight.surveys.value("P")};
     const auto refit=m.solve().results.value("P");
-    check(refit.accepted && std::abs(refit.position.x()-4)<1e-9 &&
-          refit.position.y()>4.5,"remeasure along the recorded tangent");
+    check(refit.accepted && QLineF(refit.position,target).length()<1e-6,
+          "remeasure discards historical tangent");
     m.nodes["P"].survey["line_dy"]=0;
     const auto invalid=m.solve();
-    check(invalid.skipped.contains("P") && !invalid.results.value("P").accepted,
-          "missing direction cannot silently release a wall constraint");
+    check(invalid.results.value("P").accepted && QLineF(invalid.results.value("P").position,target).length()<1e-6,
+          "invalid historical axis cannot block free remeasurement");
 }
 }
 int main()

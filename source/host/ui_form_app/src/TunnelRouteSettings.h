@@ -61,6 +61,9 @@ inline QString startKey(const Turn& t)
 
 inline QString validate(Config& config)
 {
+    if (config.widthEnabled && !(std::isfinite(config.width) && config.width>0 &&
+        config.tolerance>=0 && config.tolerance<config.width))
+        return QStringLiteral("有效宽度须大于 0，允许偏差须非负且小于有效宽度。");
     if (!std::isfinite(config.snap) || !std::isfinite(config.alert) ||
         config.snap<=0 || config.alert<=config.snap)
         return QStringLiteral("贴线偏差须大于 0，暂停阈值须大于贴线偏差。");
@@ -128,10 +131,17 @@ inline Config loadConfig(const QString& file)
 {
     if (file.isEmpty()) return {};
     QSettings ini(file,QSettings::IniFormat);
+    Config legacy;
+    legacy.width=ini.value("Fusion/width",0).toDouble();
     const auto root=QJsonDocument::fromJson(ini.value(settings::configKey).toByteArray()).object();
     if (root["version"].toInt()!=1 || !root["turns"].isArray() ||
-        !root["detect"].isBool() || !root["pause"].isBool()) return {};
+        !root["detect"].isBool() || !root["pause"].isBool()) return legacy;
     Config cfg;
+    cfg.previewPending=root["preview_pending"].toBool();
+    cfg.widthEnabled=root["width_enabled"].toBool();
+    cfg.lineEnabled=root["line_enabled"].toBool();
+    cfg.width=root["width_m"].toDouble(legacy.width);
+    cfg.tolerance=root["width_tolerance_m"].toDouble();
     cfg.detect=root["detect"].toBool();
     cfg.pause=root["pause"].toBool();
     cfg.snap=root["snap"].toDouble();
@@ -176,6 +186,8 @@ inline QByteArray configBytes(const Config& config)
         turns.append(record);
     }
     QJsonObject root{{"version",1},{"detect",cfg.detect},{"pause",cfg.pause},
+                      {"preview_pending",cfg.previewPending},{"width_enabled",cfg.widthEnabled},{"line_enabled",cfg.lineEnabled},
+                      {"width_m",cfg.width},{"width_tolerance_m",cfg.tolerance},
                       {"snap",cfg.snap},{"alert",cfg.alert},{"turns",turns}};
     return QJsonDocument(root).toJson(QJsonDocument::Compact);
 }

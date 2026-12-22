@@ -94,8 +94,7 @@ void AppWindow::installFusionPages() {
   grid->addWidget(constraints,0,1);
   auto* f = new QFormLayout(constraints);f->setContentsMargins(24,24,24,24);f->setVerticalSpacing(14);
   auto number=[&](QString name,QString key,double min,double max,double def){auto* box=new QDoubleSpinBox;box->setRange(min,max);box->setSingleStep(0.05);box->setSuffix(" m");box->setValue(cfg.value(key,def).toDouble());f->addRow(name,box);return box;};
-  auto* width=number(tr("两侧天线有效宽度（0 关闭）"),"Fusion/width",0,500,0);
-  width->setObjectName("fusionSettingsWidth");
+  f->addRow(tunnelConstraints());
   auto* residual=number(tr("最大测距残差"),"Fusion/residual",0.01,20,0.5);
   auto* rounds = new QSpinBox;
   rounds->setObjectName("advancingRounds");
@@ -125,16 +124,15 @@ void AppWindow::installFusionPages() {
   connect(defaults,&QPushButton::clicked,constraints,[=]{
     rounds->setValue(tunnel_rounds::defaultCount);
     calibrationRounds->setValue(distance_profile::defaultRounds);
-    width->setValue(0);residual->setValue(0.5);repeat->setValue(0.75);interval->setValue(1000);
+    emit constraintDraftChanged(false,false,0,0,0.5);residual->setValue(0.5);repeat->setValue(0.75);interval->setValue(1000);
     samples->setCurrentText("3");failures->setValue(5);stall->setValue(100);
   });
   connect(apply,&QPushButton::clicked,constraints,[=,this]{
     if(tunnelMeasuring_){hint->setText(tr("正在测距，请在本轮结束后应用。"));return;}
-    QSettings s(workSettings(),QSettings::IniFormat);s.setValue("Fusion/width",width->value());s.setValue("Fusion/residual",residual->value());s.setValue("Fusion/repeat",repeat->value());s.setValue("Fusion/interval",interval->value());
+    QSettings s(workSettings(),QSettings::IniFormat);s.setValue("Fusion/residual",residual->value());s.setValue("Fusion/repeat",repeat->value());s.setValue("Fusion/interval",interval->value());
     stall->setValue(stall->value()/10*10);
     s.setValue("Fusion/N",samples->currentText().toInt());s.setValue("Fusion/F",failures->value());s.setValue("Fusion/T",stall->value());s.sync();
     if(s.status()!=QSettings::NoError){hint->setText(tr("保存失败"));return;}
-    if(auto* w=findChild<QDoubleSpinBox*>("fusionPanelWidth"))w->setValue(width->value());
     tunnelTrackingTimer_->setInterval(interval->value());
     QSettings global("dss","uwb_station_fusion");
     global.setValue(tunnel_rounds::settingsKey, rounds->value());
@@ -150,8 +148,7 @@ void AppWindow::installFusionPages() {
     rounds->setValue(tunnel_rounds::configuredCount());
     calibrationRounds->setValue(configuredCalibrationRounds());
     samples->setCurrentText("3");samples->setCurrentText(s.value("Fusion/N",3).toString());failures->setValue(s.value("Fusion/F",5).toInt());stall->setValue(s.value("Fusion/T",100).toInt());
-    width->setValue(s.value("Fusion/width",0).toDouble());residual->setValue(s.value("Fusion/residual",0.5).toDouble());repeat->setValue(s.value("Fusion/repeat",0.75).toDouble());interval->setValue(s.value("Fusion/interval",1000).toInt());
-    if(auto* w=findChild<QDoubleSpinBox*>("fusionPanelWidth"))w->setValue(width->value());
+    residual->setValue(s.value("Fusion/residual",0.5).toDouble());repeat->setValue(s.value("Fusion/repeat",0.75).toDouble());interval->setValue(s.value("Fusion/interval",1000).toInt());
     if(auto* h=findChild<QDoubleSpinBox*>("advancingHeight")){QSignalBlocker block(h);h->setValue(s.value("Fusion/advancingHeight",0).toDouble());}
     hint->setText(tr("两项全局轮数适用于所有工程和自由模式，其他定位参数按工作区保存。"));
   };connect(this,&AppWindow::workspaceChanged,body,reload);reload();

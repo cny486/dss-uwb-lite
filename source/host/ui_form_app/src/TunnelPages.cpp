@@ -1187,12 +1187,21 @@ void AppWindow::confirmTunnelAnchor(const QString& key)
   QMessageBox review(QMessageBox::Question,tr("确认推进基站"),
       tr("%1 · %2\n测距初算 (%3, %4) m").arg(key,candidate.wallNote)
           .arg(candidate.rawPosition.x(),0,'f',3).arg(candidate.rawPosition.y(),0,'f',3),QMessageBox::Cancel,this);
-  review.setText(review.text() + '\n' + roundDecisionText(candidate.survey));
+  const auto& data=candidate.survey;
+  review.setText(review.text()+tr(" · 残差 %1 m").arg(data["free_rmse_m"].toDouble(),0,'f',3)
+                 +'\n'+roundDecisionText(data));
+  auto* retry=review.addButton(tr("复测"),QMessageBox::ActionRole);
   auto* raw=review.addButton(tr("采用初算点"),QMessageBox::AcceptRole);
   QPushButton* wall=nullptr;
   if (candidate.hasWall) {
-    review.setInformativeText(tr("侧线候选 (%1, %2) m").arg(candidate.wallPoint.x(),0,'f',3).arg(candidate.wallPoint.y(),0,'f',3));
-    if (candidate.applyWall) wall=review.addButton(tr("采用贴线点"),QMessageBox::AcceptRole);
+    QString detail=tr("约束候选 (%1, %2) m · 修正 %3 m · 残差 %4 m")
+        .arg(candidate.wallPoint.x(),0,'f',3).arg(candidate.wallPoint.y(),0,'f',3)
+        .arg(data["correction_m"].toDouble(),0,'f',3).arg(data["candidate_rmse_m"].toDouble(),0,'f',3);
+    if (data.contains("width_before_m"))
+      detail+=tr("\n局部宽度 %1 → %2 m").arg(data["width_before_m"].toDouble(),0,'f',3)
+          .arg(data["width_after_m"].toDouble(),0,'f',3);
+    review.setInformativeText(detail);
+    if (candidate.applyWall) wall=review.addButton(data["candidate_wall"].toBool()?tr("采用贴线点"):tr("采用宽度修正点"),QMessageBox::AcceptRole);
   }
   review.setDefaultButton(QMessageBox::Cancel);
   review.exec();
@@ -1201,6 +1210,10 @@ void AppWindow::confirmTunnelAnchor(const QString& key)
   if (projectEpoch_ != reviewEpoch) return;
   if (!useWall && review.clickedButton()!=raw) {
     tracePosition("anchor_cancelled", {{"measurement_id",candidate.measurementId},{"target",key},{"section",candidate.segment}});
+    if (review.clickedButton()==retry && tunnelFixes_.value(key).updatedMs==candidate.updatedMs) {
+      tunnelFixes_.remove(key);
+      measureTunnelTarget(key,true);
+    }
     return;
   }
   if (!tunnelDevices_.contains(key) ||
@@ -1219,21 +1232,25 @@ void AppWindow::confirmTunnelAnchor(const QString& key)
   device.survey = candidate.survey;
   device.survey["original_x"] = device.position.x();
   device.survey["original_y"] = device.position.y();
-  device.survey["used_wall"] = useWall;
+  const bool snapped=useWall && data["candidate_wall"].toBool();
+  device.survey["used_wall"]=snapped;
+  device.survey["used_width"]=useWall && data["used_width"].toBool();
+  device.survey["final_rmse_m"]=data[useWall?"candidate_rmse_m":"free_rmse_m"];
   device.optimizationBatch.clear();
   device.history = {};
   device.remeasured = {};
   device.liveSurvey = {};
 
-  tracePosition("anchor_confirmed",{{"measurement_id",candidate.measurementId},{"target",key},{"section",candidate.segment},{"used_wall",useWall},
-      {"raw_x_m",candidate.rawPosition.x()},{"raw_y_m",candidate.rawPosition.y()},
-      {"x_m",device.position.x()},{"y_m",device.position.y()}});
   device.confirmed = true;
   device.canRelocate = false;
   device.references = candidate.references;
   if (useWall) {device.references += candidate.wallReferences;device.references.removeDuplicates();}
   device.fixedAtMs = candidate.updatedMs;
   if (!saveTunnelDevices()) { device=before; return; }
+  tracePosition("anchor_confirmed",{{"measurement_id",candidate.measurementId},{"target",key},{"section",candidate.segment},{"used_wall",snapped},
+      {"used_width",device.survey["used_width"]},{"constraint_mode",data["constraint_mode"]},{"candidate_wall",data["candidate_wall"]},
+      {"raw_x_m",candidate.rawPosition.x()},{"raw_y_m",candidate.rawPosition.y()},
+      {"x_m",device.position.x()},{"y_m",device.position.y()}});
   tunnelFixes_.remove(key);
   emit tunnelSectionChanged();
   refreshTunnelDevices();
@@ -2024,7 +2041,7 @@ void AppWindow::renderTunnelMap(bool fit)
       }
       path->setData(time, x, y, true);
     }
-    if (it->role==TunnelRole::AdvancingAnchor && fix->hasWall) {
+    if (it->role==TunnelRole::AdvancingAnchor && fix->applyWall) {
       auto* pair=new QCPCurve(tunnelPlot_->xAxis,tunnelPlot_->yAxis);
       pair->removeFromLegend();
       pair->setPen(QPen(QColor("#8269aa"),1,Qt::DashLine));
@@ -2050,7 +2067,8 @@ void AppWindow::renderTunnelMap(bool fit)
     tunnelMapFitted_ = points > 0;
   }
   // An existing wall can depend on an earlier survey.
-  const auto section=remeasureMap_ ? tunnel_geometry::Section{} : tunnelRouteState().current;
+  const auto route=remeasureMap_ ? TunnelRouteState{} : tunnelRouteState();
+  const auto section=route.config.lineEnabled ? route.current : tunnel_geometry::Section{};
   for (const auto& wall : section.walls) {
     if (!wall.valid) continue;
     if (current && std::any_of(wall.anchors.cbegin(), wall.anchors.cend(),
@@ -2177,9 +2195,10 @@ void AppWindow::measureTunnelTarget(const QString& uuid, bool advancing, const Q
   };
   const double maximumResidualMeters = positive(QStringLiteral("Fusion/residual"), 0.5);
   const double maximumRepeatErrorMeters = positive(QStringLiteral("Fusion/repeat"), 0.75);
-  const double width = advancing ? positive(QStringLiteral("Fusion/width"), 0) : 0;
+  auto route=advancing ? tunnelRouteState(uuid) : TunnelRouteState{};
+  const double width=route.config.widthEnabled ? route.config.width : 0;
   const qint64 startedMs = availabilityTimeMs();
-  tunnel_geometry::Section section = advancing ? tunnelRouteState(uuid).current : tunnelSection();
+  tunnel_geometry::Section section = advancing ? route.current : tunnelSection();
   QVector<QVector<RangeObservation>> roundRanges;
   QJsonArray surveyRanges;
   const bool pairOnly = !partner.isEmpty();
@@ -2672,7 +2691,14 @@ void AppWindow::measureTunnelTarget(const QString& uuid, bool advancing, const Q
           {"accepted_round_ids",acceptedRoundIds},
           {"max_repeat_error_m", maximumRepeatErrorMeters}, {"pass", repeatsAgree}});
     }
-    if (repeatsAgree) {
+    const auto worstResidual=[&](QPointF p) {
+      double worst=0;
+      for (const auto& ranges:roundRanges) worst=std::max(worst,rangeResidual(ranges,p));
+      return worst;
+    };
+    if (advancing && worstResidual(best.position)>maximumResidualMeters) {
+      summary=tr("初算点跨轮残差超限，请重新测量");
+    } else if (repeatsAgree) {
       positionAccepted = true;
       tunnelDevices_[uuid].hiddenOnMap = false;
       auto& fix = tunnelFixes_[uuid];
@@ -2682,8 +2708,20 @@ void AppWindow::measureTunnelTarget(const QString& uuid, bool advancing, const Q
       fix.references = references;
       fix.updatedMs = QDateTime::currentMSecsSinceEpoch();
       if (advancing) {
-        const auto route=tunnelRouteState(uuid,&best.position);
-        const auto local=route.decisions.value(uuid);
+        route.samples[uuid].point=best.position;
+        auto local=tunnel_route::analyze(route.config,route.base,route.samples).value(uuid);
+        if ((route.config.lineEnabled || route.config.widthEnabled) &&
+            local.side==tunnel_route::Unknown && target.routeSide==tunnel_route::Unknown &&
+            local.section.walls[0].valid && local.section.walls[1].valid) {
+          bool ok=false;
+          const QStringList options{tr("保留初算点"),tr("左侧"),tr("右侧")};
+          const auto choice=QInputDialog::getItem(this,tr("核对推进站侧别"),tr("左右距离接近，请核对现场侧别。"),
+                                                  options,0,false,&ok);
+          if (ok && options.indexOf(choice)>0) {
+            route.samples[uuid].side=options.indexOf(choice)-1;
+            local=tunnel_route::analyze(route.config,route.base,route.samples).value(uuid);
+          }
+        }
         section=local.section;
         decision["selected_round"] = best.number;
         fix.rawPosition = best.position;
@@ -2705,59 +2743,64 @@ void AppWindow::measureTunnelTarget(const QString& uuid, bool advancing, const Q
         fix.hasWall = false;
         fix.applyWall = false;
         fix.wallReferences.clear();
-        fix.wallNote = section.mode=="bend" ? tr("弯段 · 保留初算点") : tr("侧线不足 · 保留初算点");
-        if (target.routeSide==tunnel_route::Unassigned) {
-          fix.wallNote=tr("侧别暂未确定 · 保留初算点");
-        } else if (section.walls[0].valid && section.walls[1].valid) {
-          const auto left=section.project(0,fix.rawPosition), right=section.project(1,fix.rawPosition);
-          const double dl=QLineF(left,fix.rawPosition).length(), dr=QLineF(right,fix.rawPosition).length();
-          const bool ambiguous=local.side==tunnel_route::Unknown;
-          int side=local.side;
-          if (QPointF::dotProduct(right-left,section.across)<=0) {
-            side=-1;
-            fix.wallNote=tr("侧线交叉 · 请重新定线");
-          } else if (ambiguous) {
-            bool ok=false;
-            const QStringList options{tr("保留初算点"),tr("左侧"),tr("右侧")};
-            const QString choice=QInputDialog::getItem(this,tr("核对推进站侧别"),tr("左右距离接近，请核对现场侧别。"),
-                options,0,false,&ok);
-            side=ok ? options.indexOf(choice)-1 : -1;
-            fix.wallNote=tr("左右侧不明确 · 保留初算点");
-            tracePosition("side_review",{{"section",section.id},{"left_distance_m",dl},{"right_distance_m",dr},
-                {"threshold_m",route.config.snap},{"choice",!ok?"cancel":side<0?"raw":side?"right":"left"}});
+        const auto& cfg=route.config;
+        const bool snap=local.canSnap(cfg);
+        const auto raw=fix.rawPosition;
+        const auto before=worstResidual(raw);
+        fix.residual=before;
+        fix.wallPoint=raw;
+        fix.wallNote=local.status(cfg);
+        QString fallback;
+        if (snap) {
+          const auto& wall=section.walls[local.side];
+          fix.wallPoint=section.project(local.side,raw);
+          fix.wallReferences=wall.anchors;
+          fix.wallDeviation=local.deviation;
+          fix.survey["side"]=local.side?"right":"left";
+          fix.survey["line_dx"]=wall.tangent.x();
+          fix.survey["line_dy"]=wall.tangent.y();
+          fix.survey["wall_refs"]=QJsonArray::fromStringList(wall.anchors);
+        } else if (local.band.weight>0 && std::abs(local.band.excess(raw))>1e-8) {
+          // Fit the selected round with fixed controls and two free coordinates.
+          // All accepted rounds independently check the candidate below.
+          tunnel_network::Stations stations;
+          stations[uuid]={raw,{},target.height,false,local.band};
+          QVector<tunnel_network::Range> edges;
+          for (const auto& entry:surveyRanges) {
+            const auto o=entry.toObject();
+            if (o["round"].toInt()!=best.number) continue;
+            const auto ref=o["station"].toString();
+            stations[ref]={{o["anchor_x_m"].toDouble(),o["anchor_y_m"].toDouble()},
+                           {},o["anchor_z_m"].toDouble(),true};
+            edges.append({uuid,ref,o["distance_m"].toDouble()});
           }
-          if (side>=0) {
-            fix.hasWall=true;
-            fix.wallPoint=side ? right : left;
-            fix.survey["side"]=side?"right":"left";
-            fix.survey["line_dx"]=section.walls[side].tangent.x();
-            fix.survey["line_dy"]=section.walls[side].tangent.y();
-            fix.wallReferences=section.walls[side].anchors;
-            fix.wallDeviation=QPointF::dotProduct(fix.rawPosition-fix.wallPoint,section.across);
-            double rawError=0, snappedError=0;
-            for (const auto& ranges : roundRanges) {
-              rawError=std::max(rawError,rangeResidual(ranges,fix.rawPosition));
-              snappedError=std::max(snappedError,rangeResidual(ranges,fix.wallPoint));
-            }
-            fix.residualIncreased=snappedError>rawError+0.05;
-            fix.applyWall=std::abs(fix.wallDeviation)<=route.config.snap &&
-                std::isfinite(snappedError) && snappedError<=maximumResidualMeters;
-            fix.wallNote=side ? tr("右侧") : tr("左侧");
-            if (section.walls[side].inferred) fix.wallNote+=tr("（按宽度推算）");
-            if (fix.applyWall) {fix.position=fix.wallPoint;fix.residual=snappedError;}
-            else if (std::abs(fix.wallDeviation)>route.config.snap)
-              fix.wallNote+=tr(" · 横向偏差 %1 m，保留初算点").arg(fix.wallDeviation,0,'f',2);
-            else fix.wallNote+=tr(" · 贴线残差超限，保留初算点");
-            tracePosition("wall_constraint",{{"section",section.id},{"mode",section.mode},{"side",side?"right":"left"},
-              {"manual_side",target.routeSide>=0 || ambiguous},{"max_rmse_m",maximumResidualMeters},{"deviation_m",fix.wallDeviation},
-              {"snap_m",route.config.snap},{"trend",local.trend},{"range_anchors",QJsonArray::fromStringList(references)},
-              {"inferred",section.walls[side].inferred},{"anchors",QJsonArray::fromStringList(fix.wallReferences)},
-              {"left_distance_m",dl},{"right_distance_m",dr},{"raw_x_m",fix.rawPosition.x()},{"raw_y_m",fix.rawPosition.y()},
-              {"wall_x_m",fix.wallPoint.x()},{"wall_y_m",fix.wallPoint.y()},{"applied",fix.applyWall},
-              {"raw_rmse_m",rawError},{"wall_rmse_m",snappedError},{"heading_deg",section.heading}});
-          }
+          const auto result=tunnel_network::optimize(stations,edges,maximumResidualMeters).value(uuid);
+          if (result.accepted) fix.wallPoint=result.position;
+          else fallback=result.reason.isEmpty()?tr("宽度优化失败"):result.reason;
         }
-        if (!local.warning.isEmpty()) fix.wallNote+=" · "+local.warning;
+        const double after=worstResidual(fix.wallPoint);
+        if (fallback.isEmpty()) fallback=local.rejection(raw,fix.wallPoint,snap,before,after,maximumResidualMeters);
+        fix.hasWall=snap || QLineF(raw,fix.wallPoint).length()>1e-8;
+        fix.applyWall=fix.hasWall && fallback.isEmpty();
+        if (fix.applyWall) {
+          fix.position=fix.wallPoint;
+          fix.residual=after;
+          fix.wallReferences+=local.band.references;
+          fix.wallReferences.removeDuplicates();
+        } else {
+          fix.wallReferences.clear();
+          if (!fallback.isEmpty()) fix.wallNote+=" · "+fallback+tr("，保留初算点");
+        }
+        auto info=local.record(cfg,raw,fix.wallPoint,snap,before,after,fallback);
+        for (auto it=info.begin();it!=info.end();++it) {
+          fix.survey[it.key()]=it.value();
+          decision[it.key()]=it.value();
+        }
+        info["section"]=section.id;
+        info["side"]=fix.survey["side"];
+        info["anchors"]=fix.survey["wall_refs"];
+        info["heading_deg"]=section.heading;
+        tracePosition("wall_constraint",info);
       }
       if (!advancing) {
         // Use the selected solution's own ranges, even when later repeats finished much later.

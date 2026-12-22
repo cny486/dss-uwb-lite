@@ -83,32 +83,32 @@ void refine(NetworkPreview& out,const Stations& stations,const QVector<Range>& r
             review(out,it.key(),QObject::tr("存在镜像解，请核对方向"));
     }
     auto origin=base;
-    // Check the original lines against current controls. An inferred wall has
-    // the same anchors as its measured counterpart and must be released with it.
-    for (int side:{Left,Right}) {
-        auto& wall=origin.walls[side];
-        for (const auto& key:wall.anchors) {
-            if (!samples.contains(key) || !samples.value(key).valid ||
-                (!wall.inferred && sides.value(key,Unknown)!=Unknown && sides.value(key)!=side) ||
-                QLineF(samples.value(key).point,stations.value(key).original).length()>config.snap ||
-                (!wall.inferred && wall.valid &&
-                 QLineF(origin.project(side,samples.value(key).point),samples.value(key).point).length()>config.snap)) {
+    // The free fit supplies all moving coordinates. Never import a previous
+    // tangent or a wall inferred from a saved width.
+    for (auto& wall:origin.walls) {
+        if (wall.inferred || wall.anchors.size()<2) wall.valid=false;
+        for (const auto& key:wall.anchors)
+            if (!samples.contains(key) || !samples.value(key).initial || !samples.value(key).valid ||
+                samples.value(key).side==Unassigned)
                 wall.valid=false;
-                break;
-            }
-        }
     }
-    if (!origin.walls[0].valid || !origin.walls[1].valid)
-        for (auto& wall:origin.walls) if (wall.inferred) wall.valid=false;
     const auto decisions=analyze(config,origin,samples);
-    QSet<QString> projected;
+    QSet<QString> projected,adjusting;
+    const auto freeResults=out.results;
+    QMap<QString,Result> constrained;
+    Decisions finalGeometry;
+    QString fallback;
     for (auto it=decisions.cbegin();it!=decisions.cend();++it) {
         const auto& d=it.value();
         const auto key=it.key();
         review(out,key,d.warning);
         if (d.exitReady) review(out,key,QObject::tr("两侧已趋于平直，可核对出弯站 %1").arg(d.suggestedStart.right(6)));
-        if (d.side==Unknown || !d.hasDeviation || d.section.mode=="bend" ||
-            std::abs(d.deviation)>config.snap || !d.warning.isEmpty()) continue;
+        if (d.band.weight>0) {
+            working[key].band=d.band;
+            if (std::abs(d.band.excess(working.value(key).original))>1e-8)
+                adjusting.insert(key);
+        }
+        if (!d.canSnap(config)) continue;
         const auto& line=d.section.walls[d.side];
         if (!line.valid || line.anchors.isEmpty() || line.anchors.contains(key)) continue;
         const auto point=d.section.project(d.side,samples.value(key).point);
@@ -118,29 +118,44 @@ void refine(NetworkPreview& out,const Stations& stations,const QVector<Range>& r
         working[key].tangent=line.tangent;
         projected.insert(key);
     }
-    if (!projected.isEmpty()) {
+    adjusting.unite(projected);
+    if (!adjusting.isEmpty()) {
         QJsonArray trace;
-        const auto constrained=optimize(working,ranges,limit,&trace,true);
-        bool safe=true;
+        constrained=optimize(working,ranges,limit,&trace,true);
+        if (config.widthEnabled) {
+            auto updated=samples;
+            for (auto it=constrained.cbegin();it!=constrained.cend();++it)
+                if (it->accepted) updated[it.key()].point=it->position;
+            finalGeometry=analyze(config,origin,updated);
+        }
         for (auto it=out.results.cbegin();it!=out.results.cend();++it) {
             if (!it->accepted) continue;
             const auto after=constrained.value(it.key());
-            // A gradual bend can start before the first >1 m warning. An
-            // inferred straight must not override a much better free fit.
-            // Preserve explicitly supplied walls in a straight-only survey.
-            const bool inferred=!config.turns.isEmpty() ||
-                !origin.walls[0].valid || !origin.walls[1].valid;
-            if (!after.accepted || after.ambiguous || after.changedBranch ||
-                (inferred && after.after>1.25*it->after+0.01) ||
-                QLineF(it->position,after.position).length()>config.snap+1e-8) {
-                safe=false;
+            const auto d=decisions.value(it.key());
+            if (!after.accepted || after.ambiguous || after.changedBranch || it->ambiguous)
+                fallback=after.reason.isEmpty()?QObject::tr("联合解几何不可靠"):after.reason;
+            else if (projected.contains(it.key()) && QLineF(it->position,after.position).length()>config.snap+1e-8)
+                fallback=QObject::tr("贴线移动超限");
+            else
+                fallback=d.rejection(it->position,after.position,projected.contains(it.key()),it->after,after.after,limit);
+            if (fallback.isEmpty() && d.band.weight>0) {
+                const auto revised=finalGeometry.value(it.key());
+                if (revised.band.weight<=0 || revised.side!=d.side || revised.section.id!=d.section.id)
+                    fallback=QObject::tr("优化后局部宽度依据不可靠");
+                else if (std::abs(revised.band.excess(after.position))>
+                         (projected.contains(it.key()) ? 0 : std::abs(d.band.excess(it->position)))+1e-6)
+                    fallback=QObject::tr("优化后局部宽度与约束冲突");
+            }
+            if (!fallback.isEmpty()) {
+                fallback=it.key().right(6)+" · "+fallback+QObject::tr("，保留自由解");
                 break;
             }
         }
-        if (!safe) {
-            for (const auto& key:std::as_const(projected))
+        if (!fallback.isEmpty()) {
+            for (const auto& key:std::as_const(adjusting)) {
                 out.liveSurveys[key]["wall_fallback"]=true;
-            projected.clear();
+                review(out,key,fallback);
+            }
         } else {
             for (auto it=out.results.begin();it!=out.results.end();++it) {
                 if (!it->accepted) continue;
@@ -159,10 +174,35 @@ void refine(NetworkPreview& out,const Stations& stations,const QVector<Range>& r
         const auto key=it.key();
         const auto freePoint=samples.value(key).point;
         const auto d=decisions.value(key);
-        const bool snapped=projected.contains(key);
+        const bool snapped=fallback.isEmpty() && projected.contains(key);
         auto& live=out.liveSurveys[key];
-        live["free_x_m"]=freePoint.x();
-        live["free_y_m"]=freePoint.y();
+        auto trial=constrained.value(key,*it);
+        if (!trial.accepted) {
+            trial.position=working.value(key).original;
+            double squared=0;
+            int count=0;
+            for (const auto& edge:ranges) {
+                if (edge.target!=key && edge.reference!=key) continue;
+                if (!working.contains(edge.target) || !working.contains(edge.reference)) continue;
+                const auto& a=working.value(edge.target);
+                const auto& b=working.value(edge.reference);
+                const auto delta=a.original-b.original;
+                const double error=std::hypot(delta.x(),delta.y(),a.height-b.height)-edge.distance;
+                squared+=error*error;
+                ++count;
+            }
+            if (count) trial.after=std::sqrt(squared/count);
+        }
+        const auto info=d.record(config,freePoint,trial.position,projected.contains(key),
+                                 freeResults.value(key).after,trial.after,fallback);
+        for (auto field=info.begin();field!=info.end();++field) live[field.key()]=field.value();
+        if (d.band.weight>0 && trial.accepted && finalGeometry.value(key).band.weight>0)
+            live["width_after_m"]=finalGeometry.value(key).band.at(trial.position);
+        live["final_x_m"]=it->position.x();
+        live["final_y_m"]=it->position.y();
+        if (live["used_width"].toBool()) {
+            for (const auto& ref:d.band.references) out.participants.insert(ref);
+        }
         live["heading_deg"]=d.section.heading;
         live["mode"]=d.section.mode;
         live["section"]=d.section.id;
@@ -188,6 +228,11 @@ void refine(NetworkPreview& out,const Stations& stations,const QVector<Range>& r
         for (const auto& name:{"section","mode","heading_deg","route_side","used_wall",
                                "wall_refs","line_dx","line_dy","free_x_m","free_y_m"})
             if (live.contains(name)) source[name]=live.value(name);
+        if (live["used_width"].toBool()) {
+            auto& refs=out.firstReferences[key];
+            refs+=d.band.references;
+            refs.removeDuplicates();
+        }
         if (snapped) {
             source["side"]=d.side==Left ? "left" : "right";
             auto& refs=out.firstReferences[key];

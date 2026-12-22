@@ -42,7 +42,12 @@ void Measurement::useFixedControlsOnly()
   }
   // A manual segment's heading and boundary may have been derived from a
   // previous advance. Only a line defined entirely by fixed controls is safe.
-  bool reset=!section.from.isEmpty() || section.mode=="bend";
+  if (section.mode=="bend" || !section.manualKeys[0].isEmpty() || !section.manualKeys[1].isEmpty()) {
+    section.walls[0]={};
+    section.walls[1]={};
+    return;
+  }
+  bool reset=!section.from.isEmpty();
   for (const auto& wall:section.walls) {
     if (wall.valid && wall.anchors.isEmpty()) reset=true;
     for (const auto& key:wall.anchors) {
@@ -249,18 +254,8 @@ NetworkPreview Measurement::solve(const QMap<QString,QJsonObject>& recovered) co
   QMap<QString,Station> stations;
   for (auto it=nodes.cbegin();it!=nodes.cend();++it) {
     if (preview.skipped.contains(it.key()) || !it->confirmed) continue;
-    const auto survey=preview.surveys.value(it.key());
-    QPointF axis;
-    if (!freeCoordinates && !it->initial && survey["used_wall"].toBool()) {
-      axis={survey["line_dx"].toDouble(),survey["line_dy"].toDouble()};
-      const double length=std::hypot(axis.x(),axis.y());
-      if (std::abs(length-1)>1e-5) {
-        preview.skipped[it.key()]=QObject::tr("缺少原侧线方向");
-        continue;
-      }
-      axis/=length;
-    }
-    stations[it.key()]={it->current,axis,it->height,it->initial};
+    // Historical projection axes are never evidence for a new solution.
+    stations[it.key()]={it->current,{},it->height,it->initial};
   }
 
   // Old advancing coordinates are starting values, never fixed controls.
