@@ -1,5 +1,9 @@
 # TUN-001 · 推进基站定位约束
 
+TUN-004：转角 nextWidth 为下一段有效宽度，零或缺失沿用上一段。预览与求解共用 cornerOffset，采用有向角，左负右正。
+
+TUN-003：TunnelEditor.h 和 TunnelPreview.h 共用草稿，按段示意绘制，段内非实测。TunnelForced.h 新增 segments，旧工程缺省时按原站号解析。TunnelPages.cpp 对明确标记为自由的推进站绕过几何求解并在确认时复核角色与配置。
+
 TUN-002 独立入口：FusionOperations.inc 地图左下按钮 → TunnelForcedEditor.inc，工程 section/forcedV1，默认关闭。TunnelForced.h 用左侧两控制点、等宽和有向角确定分段轴；TunnelPages.cpp 逐站约束解算及确认复核。TunnelNetworkDialog.inc 在强制模式下阻止原整网求解和写回。关闭后恢复下述辅助路径。
 
 以下文件相对 source/host/ui_form_app/src。FusionOperations.inc、FusionPages.inc 共用 TunnelSection.inc 的约束编辑区。TunnelRouteSettings.h 按工程保存 route/config，旧 Fusion/width 仅提供初值。应用使旧候选失效，首次整网预览标记随结果确认一并清除。

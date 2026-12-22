@@ -35,6 +35,10 @@ int main() {
     CHECK(solve(a,"03",{13,-5},0,obs,{1},0.2,out).isEmpty() && QLineF(out,{14,-6}).length()<0.001);
     s["02"].point={0,10};
     CHECK(axisFor(c,s,"03",a).isEmpty() && a.contains({6,14}));
+    c.width=1.5;c.turns={{"04","05",-90,1}};
+    s["04"].point={0,4};s["05"].point={1.5,5};
+    CHECK(axisFor(c,s,"05",a).isEmpty() && a.contains({1.5,5}));
+    c.sides["06"]=1;CHECK(axisFor(c,s,"06",a).isEmpty() && a.contains({-2,5}) && !a.contains({-2,5.5}));
     c.sides.remove("03"); CHECK(!axisFor(c,s,"03",a).isEmpty());
     c.turns={{"missing",{},45}}; CHECK(!validate(c,s).isEmpty());
     return 0;

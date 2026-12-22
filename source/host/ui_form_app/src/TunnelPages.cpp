@@ -1178,9 +1178,12 @@ void AppWindow::confirmTunnelAnchor(const QString& key)
   const auto candidate = tunnelFixes_.value(key);
   if (!candidate.updatedMs || candidate.references.size() < 3) return;
   const auto model=tunnel_forced::load(workSettings());
-  const bool strict=model.enabled;
+  const bool freeStation=tunnel_forced::isFree(model,key);
+  const bool strict=model.enabled && !freeStation;
   auto validModel=[&] {
     const auto current=tunnel_forced::load(workSettings());
+    if (freeStation) return tunnel_forced::isFree(current,key) && !candidate.hasWall &&
+      candidate.survey["forced_config"].toString().toUtf8()==tunnel_forced::encode(current);
     if (!strict) return !current.enabled && !candidate.survey.contains("forced_config");
     tunnel_forced::Axis axis;
     return current.enabled && candidate.applyWall && candidate.hasWall &&
@@ -2214,8 +2217,10 @@ void AppWindow::measureTunnelTarget(const QString& uuid, bool advancing, const Q
   const double maximumResidualMeters = positive(QStringLiteral("Fusion/residual"), 0.5);
   const double maximumRepeatErrorMeters = positive(QStringLiteral("Fusion/repeat"), 0.75);
   const auto model=advancing && partner.isEmpty()?tunnel_forced::load(workSettings()):tunnel_forced::Config{};
+  const bool freeStation=tunnel_forced::isFree(model,uuid);
   tunnel_forced::Axis axis;
-  if (model.enabled) {
+  if (freeStation) tunnelFixes_.remove(uuid);
+  if (model.enabled && !freeStation) {
     tunnelFixes_.remove(uuid);
     const auto issue=tunnel_forced::axisFor(model,forcedSites(tunnelDevices_,tunnelConflictingKeys_,tunnelDuplicateUuidKeys_),uuid,axis);
     if (!issue.isEmpty()) {
@@ -2229,7 +2234,7 @@ void AppWindow::measureTunnelTarget(const QString& uuid, bool advancing, const Q
   const double width=route.config.widthEnabled ? route.config.width : 0;
   const qint64 startedMs = availabilityTimeMs();
   tunnel_geometry::Section section = advancing ? route.current : tunnelSection();
-  if (model.enabled) {
+  if (model.enabled && !freeStation) {
     section.mode="forced"; section.id=QString("forced-%1").arg(axis.segment);
     section.forward=axis.u; section.across=tunnel_forced::right(axis.u);
   }
@@ -2732,7 +2737,7 @@ void AppWindow::measureTunnelTarget(const QString& uuid, bool advancing, const Q
     };
     QPointF strictPoint;
     QString failure;
-    if (model.enabled && repeatsAgree) {
+    if (model.enabled && !freeStation && repeatsAgree) {
       failure=tunnel_forced::solve(axis,uuid,best.position,target.height,surveyRanges,acceptedRoundIds,maximumResidualMeters,strictPoint);
       if (failure.isEmpty() && !(worstResidual(strictPoint)<=maximumResidualMeters)) failure=tr("强制点跨轮残差超限，请核对侧别、宽度和交点后复测。");
     }
@@ -2749,7 +2754,18 @@ void AppWindow::measureTunnelTarget(const QString& uuid, bool advancing, const Q
       fix.residual = best.rmse;
       fix.references = references;
       fix.updatedMs = QDateTime::currentMSecsSinceEpoch();
-      if (model.enabled) {
+      if (freeStation) {
+        fix.rawPosition=best.position;
+        fix.hasWall=fix.applyWall=false;
+        fix.wallReferences.clear();
+        fix.wallNote=tr("自由基站 · 不受隧道约束");
+        fix.measurementId=debugMeasurementId_;
+        decision["forced_config"]=QString::fromUtf8(tunnel_forced::encode(model));
+        decision["mode"]="free"; decision["constraint_mode"]=tr("自由基站");
+        decision["free_rmse_m"]=worstResidual(best.position); decision["selected_round"]=best.number;
+        decision["target_z_m"]=target.height; decision["measurement_id"]=debugMeasurementId_;
+        fix.survey=decision; fix.survey["observations"]=surveyRanges;
+      } else if (model.enabled) {
         fix.position=fix.wallPoint=strictPoint;
         fix.rawPosition=best.position;
         fix.hasWall=fix.applyWall=true;
