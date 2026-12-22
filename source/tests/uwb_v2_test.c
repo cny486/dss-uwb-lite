@@ -12,6 +12,11 @@ int main(void)
     CHECK(!v2_decode(p,18,&d) && !v2_decode(p,20,&d));
     p[11]=2; CHECK(!v2_decode(p,19,&d));
     p[11]=3; p[18]=0; CHECK(!v2_decode(p,19,&d));
+    v2_request calibration=q;
+    calibration.n=5;
+    CHECK(v2_encode(p,calibration) && p[11]==5 && v2_decode(p,19,&d) && d.n==5);
+    float round_samples[]={10,12,11,90,16};
+    CHECK(v2_aggregate(round_samples,d.n)==13);
     v2_request role = {7,0x89abcdef,0,V2_SLAVE,0,0,0};
     CHECK(v2_encode(p,role) && v2_decode(p,19,&d) && d.scope==role.scope);
     for(unsigned op=V2_MASTER;op<=V2_SLAVE;op++) {

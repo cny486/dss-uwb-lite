@@ -388,6 +388,7 @@ private:
 
   void initializeTunnelPages();
   void installFusionOperations();
+  QPushButton* forcedTunnelButton();
   QWidget* tunnelConstraints(QPushButton* apply = nullptr);
   void installFusionStations(class QVBoxLayout*);
   void syncFusionMap();

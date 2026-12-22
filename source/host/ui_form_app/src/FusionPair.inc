@@ -94,7 +94,7 @@ bool AppWindow::measureFusionPair(const QString& keyA, const QString& keyB, int 
     if (!calibrationRequest("set_uwb_calibration_mode",{{"active",true},{"ttl_ms",600000}}))
         return fail(tr("后端未确认进入标定模式。"));
     for (int i = 0; i < rounds; ++i) {
-        const auto title = tr("配对标定 %1 ↔ %2 · 第 %3/%4 轮").arg(a, b).arg(i + 1).arg(rounds);
+        const auto title = tr("配对标定 %1 ↔ %2 · 第 %3/%4 轮（每轮测距 5 次）").arg(a, b).arg(i + 1).arg(rounds);
         progress.setLabelText(title);
         progress.setValue(i);
         if (progress.wasCanceled()) { stopped=true; return fail(tr("配对标定已取消。")); }

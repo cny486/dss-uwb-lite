@@ -164,6 +164,10 @@ using tunnel_network::SurveyNode;
 
 void AppWindow::optimizeTunnelNetwork(bool remeasure)
 {
+  if (tunnel_forced::load(workSettings()).enabled) {
+    QMessageBox::information(this,tr("强制隧道"),tr("整网重算不使用强制交点模型。请按站号逐站测量；要使用原整网功能，请先在定位图关闭强制隧道。"));
+    return;
+  }
   if (remeasure && remeasureDialog_) {
     if (remeasureDialog_->isMinimized()) remeasureDialog_->showNormal();
     remeasureDialog_->raise();
@@ -497,7 +501,7 @@ void AppWindow::optimizeTunnelNetwork(bool remeasure)
     log("network_cancelled",{{"reason","preview_cancelled"}});
     return;
   }
-  if (projectEpoch_!=field.epoch ||
+  if (projectEpoch_!=field.epoch || tunnel_forced::load(workSettings()).enabled ||
       QSettings(workSettings(),QSettings::IniFormat).value(tunnel_route::settings::configKey).toByteArray()!=routeBytes) {
     tunnelStatus_->setText(tr("工程或拐点设置已变更，请重新计算。"));
     log("network_cancelled",{{"reason","route_changed"}});

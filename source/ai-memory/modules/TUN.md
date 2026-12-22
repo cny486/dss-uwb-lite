@@ -1,5 +1,7 @@
 # TUN-001 · 推进基站定位约束
 
+TUN-002 独立入口：FusionOperations.inc 地图左下按钮 → TunnelForcedEditor.inc，工程 section/forcedV1，默认关闭。TunnelForced.h 用左侧两控制点、等宽和有向角确定分段轴；TunnelPages.cpp 逐站约束解算及确认复核。TunnelNetworkDialog.inc 在强制模式下阻止原整网求解和写回。关闭后恢复下述辅助路径。
+
 以下文件相对 source/host/ui_form_app/src。FusionOperations.inc、FusionPages.inc 共用 TunnelSection.inc 的约束编辑区。TunnelRouteSettings.h 按工程保存 route/config，旧 Fusion/width 仅提供初值。应用使旧候选失效，首次整网预览标记随结果确认一并清除。
 
 TunnelRoute.cpp 分段、判断侧别、局部拟合与复核。TunnelNetwork.cpp 在原斜距目标中增加超出闭区间的横向残差项。TunnelPages.cpp 单站固定参考，只调整测量目标，保存候选与最终选择。TunnelNetworkDialog.inc 过滤历史观测并预览。TunnelSurvey.cpp 与 TunnelRouteFit.cpp 先自由起算，再使用本批坐标判断各站宽度和贴线条件，复核失败保留合格自由解。沿用 UWB-002 测距与现有转弯提示。

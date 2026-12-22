@@ -1,6 +1,6 @@
 ## 常驻单站 V2（UWB-002，唯一测距路径）
 
-配套更新 Qt、Backend 和两端固件，无模式开关和旧协议回退。一次 `uwb_v2` 请求只测一个目标，等待裁决后再发下一站。请求带 `id`、`scope_epoch`，`params` 中 source 和 target 各含 ip、session、identity、uuid6，参数 n/f/t 均为整数，t 的单位为 10 ms。channel 为 1/2/3/4/5/7，calibration 布尔值须与后端标定状态一致。后端按当前在线身份、工程与短址唯一性复核；测距成功事件带 token、epoch、双端 IP/会话、raw_distance 和 distance。普通距离按信道套用一次现有补偿；标定 N=1，distance 等于原始值。轮数、统计和解算由原业务控制。
+配套更新 Qt、Backend 和两端固件，无模式开关和旧协议回退。一次 `uwb_v2` 请求只测一个目标，等待裁决后再发下一站。请求带 `id`、`scope_epoch`，`params` 中 source 和 target 各含 ip、session、identity、uuid6，参数 n/f/t 均为整数，t 的单位为 10 ms。channel 为 1/2/3/4/5/7，calibration 布尔值须与后端标定状态一致。后端按当前在线身份、工程与短址唯一性复核；测距成功事件带 token、epoch、双端 IP/会话、raw_distance 和 distance。普通距离按信道套用一次现有补偿；配对标定每轮 N=5，固件去掉两端各一个值后取均值；旧距离点标定每通道每点计划 5 个 N=1 请求。标定 distance 等于未补偿的 raw_distance。轮数、统计和解算由原业务控制。
 
 每组按计划发起端为主机、目标端为从机，不因轮次或坐标确认而切换。V2C2/3 的字节 11 为信道，0 表示 4；切信道需重新配置两端。会话、角色和信道命中时直接发 V2C4。切换工程或标定模式时后端尝试发送 V2C5 释放已配置设备，不等待退出确认。
 

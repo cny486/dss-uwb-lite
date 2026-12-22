@@ -5,6 +5,7 @@
 #include "TunnelRounds.h"
 #include "TunnelRouteEditor.h"
 #include "TunnelRouteFit.h"
+#include "TunnelForced.h"
 #include "TunnelTransition.h"
 #include "TunnelLinkQuality.h"
 #include <QStatusBar>
@@ -157,6 +158,7 @@ constexpr int deviceIpRole = Qt::UserRole + 1;
 }
 
 #include "TunnelSection.inc"
+#include "TunnelForcedEditor.inc"
 
 void AppWindow::initializeTunnelPages()
 {
@@ -1175,6 +1177,22 @@ void AppWindow::confirmTunnelAnchor(const QString& key)
       !tunnelOnlineIps_.contains(key)) return;
   const auto candidate = tunnelFixes_.value(key);
   if (!candidate.updatedMs || candidate.references.size() < 3) return;
+  const auto model=tunnel_forced::load(workSettings());
+  const bool strict=model.enabled;
+  auto validModel=[&] {
+    const auto current=tunnel_forced::load(workSettings());
+    if (!strict) return !current.enabled && !candidate.survey.contains("forced_config");
+    tunnel_forced::Axis axis;
+    return current.enabled && candidate.applyWall && candidate.hasWall &&
+      candidate.survey["forced_config"].toString().toUtf8()==tunnel_forced::encode(current) &&
+      tunnel_forced::axisFor(current,forcedSites(tunnelDevices_,tunnelConflictingKeys_,tunnelDuplicateUuidKeys_),key,axis).isEmpty() &&
+      axis.contains(candidate.wallPoint);
+  };
+  if (!validModel()) {
+    tunnelFixes_.remove(key);
+    tunnelStatus_->setText(tr("隧道模型或控制点已变更，请复测。"));
+    return;
+  }
   if (tunnelFixExpired(key,candidate)) {
     tunnelFixes_.remove(key);
     tunnelMeasureMessages_[key] = tr("设备或参考站的位置已过期，请重新定位。");
@@ -1191,7 +1209,7 @@ void AppWindow::confirmTunnelAnchor(const QString& key)
   review.setText(review.text()+tr(" · 残差 %1 m").arg(data["free_rmse_m"].toDouble(),0,'f',3)
                  +'\n'+roundDecisionText(data));
   auto* retry=review.addButton(tr("复测"),QMessageBox::ActionRole);
-  auto* raw=review.addButton(tr("采用初算点"),QMessageBox::AcceptRole);
+  auto* raw=strict?nullptr:review.addButton(tr("采用初算点"),QMessageBox::AcceptRole);
   QPushButton* wall=nullptr;
   if (candidate.hasWall) {
     QString detail=tr("约束候选 (%1, %2) m · 修正 %3 m · 残差 %4 m")
@@ -1201,14 +1219,14 @@ void AppWindow::confirmTunnelAnchor(const QString& key)
       detail+=tr("\n局部宽度 %1 → %2 m").arg(data["width_before_m"].toDouble(),0,'f',3)
           .arg(data["width_after_m"].toDouble(),0,'f',3);
     review.setInformativeText(detail);
-    if (candidate.applyWall) wall=review.addButton(data["candidate_wall"].toBool()?tr("采用贴线点"):tr("采用宽度修正点"),QMessageBox::AcceptRole);
+    if (candidate.applyWall) wall=review.addButton(strict?tr("采用强制定位点"):data["candidate_wall"].toBool()?tr("采用贴线点"):tr("采用宽度修正点"),QMessageBox::AcceptRole);
   }
   review.setDefaultButton(QMessageBox::Cancel);
   review.exec();
   const bool useWall=wall && review.clickedButton()==wall;
   if (tracking && !tunnelTrackedRobots_.isEmpty()) tunnelTrackingTimer_->start();
   if (projectEpoch_ != reviewEpoch) return;
-  if (!useWall && review.clickedButton()!=raw) {
+  if (!useWall && (!raw || review.clickedButton()!=raw)) {
     tracePosition("anchor_cancelled", {{"measurement_id",candidate.measurementId},{"target",key},{"section",candidate.segment}});
     if (review.clickedButton()==retry && tunnelFixes_.value(key).updatedMs==candidate.updatedMs) {
       tunnelFixes_.remove(key);
@@ -1220,7 +1238,7 @@ void AppWindow::confirmTunnelAnchor(const QString& key)
       tunnelDevices_.value(key).role != TunnelRole::AdvancingAnchor ||
       tunnelFixes_.value(key).updatedMs != candidate.updatedMs || !tunnelOnlineIps_.contains(key) ||
       tunnelConflictingKeys_.contains(key) || tunnelOtaBusy(key)) return;
-  if (tunnelFixExpired(key, candidate)) {
+  if (!validModel() || tunnelFixExpired(key, candidate)) {
     tunnelFixes_.remove(key);
     tunnelStatus_->setText(tr("设备或参考站的位置已过期，请重新定位。"));
     return;
@@ -2068,7 +2086,7 @@ void AppWindow::renderTunnelMap(bool fit)
   }
   // An existing wall can depend on an earlier survey.
   const auto route=remeasureMap_ ? TunnelRouteState{} : tunnelRouteState();
-  const auto section=route.config.lineEnabled ? route.current : tunnel_geometry::Section{};
+  const auto section=route.config.lineEnabled && !tunnel_forced::load(workSettings()).enabled ? route.current : tunnel_geometry::Section{};
   for (const auto& wall : section.walls) {
     if (!wall.valid) continue;
     if (current && std::any_of(wall.anchors.cbegin(), wall.anchors.cend(),
@@ -2195,10 +2213,26 @@ void AppWindow::measureTunnelTarget(const QString& uuid, bool advancing, const Q
   };
   const double maximumResidualMeters = positive(QStringLiteral("Fusion/residual"), 0.5);
   const double maximumRepeatErrorMeters = positive(QStringLiteral("Fusion/repeat"), 0.75);
-  auto route=advancing ? tunnelRouteState(uuid) : TunnelRouteState{};
+  const auto model=advancing && partner.isEmpty()?tunnel_forced::load(workSettings()):tunnel_forced::Config{};
+  tunnel_forced::Axis axis;
+  if (model.enabled) {
+    tunnelFixes_.remove(uuid);
+    const auto issue=tunnel_forced::axisFor(model,forcedSites(tunnelDevices_,tunnelConflictingKeys_,tunnelDuplicateUuidKeys_),uuid,axis);
+    if (!issue.isEmpty()) {
+      tunnelMeasureMessages_[uuid]=issue;
+      tunnelStatus_->setText(issue);
+      QMessageBox::warning(this,tr("强制隧道"),issue);
+      return;
+    }
+  }
+  auto route=advancing && !model.enabled ? tunnelRouteState(uuid) : TunnelRouteState{};
   const double width=route.config.widthEnabled ? route.config.width : 0;
   const qint64 startedMs = availabilityTimeMs();
   tunnel_geometry::Section section = advancing ? route.current : tunnelSection();
+  if (model.enabled) {
+    section.mode="forced"; section.id=QString("forced-%1").arg(axis.segment);
+    section.forward=axis.u; section.across=tunnel_forced::right(axis.u);
+  }
   QVector<QVector<RangeObservation>> roundRanges;
   QJsonArray surveyRanges;
   const bool pairOnly = !partner.isEmpty();
@@ -2696,7 +2730,15 @@ void AppWindow::measureTunnelTarget(const QString& uuid, bool advancing, const Q
       for (const auto& ranges:roundRanges) worst=std::max(worst,rangeResidual(ranges,p));
       return worst;
     };
-    if (advancing && worstResidual(best.position)>maximumResidualMeters) {
+    QPointF strictPoint;
+    QString failure;
+    if (model.enabled && repeatsAgree) {
+      failure=tunnel_forced::solve(axis,uuid,best.position,target.height,surveyRanges,acceptedRoundIds,maximumResidualMeters,strictPoint);
+      if (failure.isEmpty() && !(worstResidual(strictPoint)<=maximumResidualMeters)) failure=tr("强制点跨轮残差超限，请核对侧别、宽度和交点后复测。");
+    }
+    if (!failure.isEmpty()) {
+      summary=tr("强制隧道 · ")+failure;
+    } else if (advancing && worstResidual(best.position)>maximumResidualMeters) {
       summary=tr("初算点跨轮残差超限，请重新测量");
     } else if (repeatsAgree) {
       positionAccepted = true;
@@ -2707,7 +2749,25 @@ void AppWindow::measureTunnelTarget(const QString& uuid, bool advancing, const Q
       fix.residual = best.rmse;
       fix.references = references;
       fix.updatedMs = QDateTime::currentMSecsSinceEpoch();
-      if (advancing) {
+      if (model.enabled) {
+        fix.position=fix.wallPoint=strictPoint;
+        fix.rawPosition=best.position;
+        fix.hasWall=fix.applyWall=true;
+        fix.wallReferences=axis.refs;
+        fix.measurementId=debugMeasurementId_;
+        fix.residual=worstResidual(strictPoint);
+        fix.segment=section.id;
+        fix.wallNote=tr("强制隧道 · 第 %1 段 · %2").arg(axis.segment).arg(model.sides[uuid]?tr("右侧"):tr("左侧"));
+        decision["forced_config"]=QString::fromUtf8(tunnel_forced::encode(model));
+        decision["section"]=section.id; decision["mode"]=section.mode;
+        decision["constraint_mode"]=tr("强制隧道"); decision["selected_round"]=best.number;
+        decision["candidate_wall"]=true; decision["used_width"]=true;
+        decision["free_rmse_m"]=worstResidual(best.position); decision["candidate_rmse_m"]=fix.residual;
+        decision["correction_m"]=QLineF(best.position,strictPoint).length();
+        decision["raw_x_m"]=best.position.x(); decision["raw_y_m"]=best.position.y();
+        decision["target_z_m"]=target.height; decision["measurement_id"]=debugMeasurementId_;
+        fix.survey=decision; fix.survey["observations"]=surveyRanges;
+      } else if (advancing) {
         route.samples[uuid].point=best.position;
         auto local=tunnel_route::analyze(route.config,route.base,route.samples).value(uuid);
         if ((route.config.lineEnabled || route.config.widthEnabled) &&

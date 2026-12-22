@@ -1,6 +1,6 @@
 # UWB-002 · 全业务常驻单站测距
 
-替代下文 UWB-001 的可选模式。Qt 统一使用 ResidentRound.inc 的 measureResidentPair，按计划逐组传入主从端、信道和标定状态；标定 N=1，普通 N/F/T 使用工作区参数。后端 resident.inc 仅在角色与信道匹配时复用，切工程、标定或取消时尝试释放，返回报表所需双端地址、时间、代次及距离。固件仅允许 V2 发起测距，保留非测距控制。详见[协议](../../RANGING.md)及[验证](../verification/UWB-002.md)。
+替代下文 UWB-001 的可选模式。Qt 统一使用 ResidentRound.inc 的 measureResidentPair，按计划逐组传入主从端、信道和标定状态；TUN-002 将配对标定从 N=1 改为 N=5，旧距离点仍排 5 个 N=1 请求，普通 N/F/T 使用工作区参数。后端 resident.inc 仅在角色与信道匹配时复用，切工程、标定或取消时尝试释放，返回报表所需双端地址、时间、代次及距离。固件仅允许 V2 发起测距，保留非测距控制。详见[协议](../../RANGING.md)及[验证](../verification/UWB-002.md)。
 
 ## UWB-001 · 历史基线
 

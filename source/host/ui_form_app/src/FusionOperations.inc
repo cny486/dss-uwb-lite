@@ -282,6 +282,7 @@ void AppWindow::installFusionOperations() {
   imuOnly->setStyleSheet("QPushButton:checked {background:#ad5005;color:white;}");
   imuOnly->setToolTip(tr("所有机器狗仅展示独立惯性推算，不使用 UWB 纠偏，不限制漂移；仅供调试"));
   grid->addWidget(imuOnly,0,0,Qt::AlignRight|Qt::AlignBottom);
+  grid->addWidget(forcedTunnelButton(),0,0,Qt::AlignLeft|Qt::AlignBottom);
   connect(imuOnly,&QPushButton::toggled,this,[this](bool on){
     imuDebug_=on;
     for(auto& n:navigation_) n.debug=on;

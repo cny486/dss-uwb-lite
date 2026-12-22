@@ -6,7 +6,9 @@ bool AppWindow::measureResidentPair(const UwbDeviceEntry& master, const UwbDevic
   if (residentReceive_) { reason=tr("已有 V2 测距任务"); return false; }
   if (!channel) channel=4;
   QSettings cfg(workSettings(),QSettings::IniFormat);
-  const int n=calibration?1:cfg.value("Fusion/N",3).toInt();
+  // Pair calibration issues one V2 request per round. The legacy distance
+  // scheduler already issues five separate requests per point and channel.
+  const int n=calibration ? (fusionSampling_ ? 5 : 1) : cfg.value("Fusion/N",3).toInt();
   const int f=cfg.value("Fusion/F",5).toInt(), t=cfg.value("Fusion/T",100).toInt();
   const auto epoch=projectEpoch_, token=QUuid::createUuid().toString(QUuid::WithoutBraces);
   const auto sessions=fastSessions_;

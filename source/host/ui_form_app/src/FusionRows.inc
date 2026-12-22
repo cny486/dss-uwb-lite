@@ -79,7 +79,7 @@ void AppWindow::installDistanceRows(QWidget* page) {
     for(const auto& r:batch->rows) {
       good+=r.measured>0; failed+=r.failed; available+=!r.manual && r.valid();
     }
-    summary->setText(tr("初始基站 %1 台    自动组合 %2 组    每组 %3 轮    成功 %4    失败 %5    %6")
+    summary->setText(tr("初始基站 %1 台    自动组合 %2 组    每组 %3 轮 × 5 次    成功 %4    失败 %5    %6")
       .arg(batch->stations.size()).arg(batch->stations.size()*(batch->stations.size()-1)/2)
       .arg(configuredCalibrationRounds()).arg(good).arg(failed).arg(batch->dirty?tr("结果待应用"):QString()));
     start->setEnabled(!fusionRowsRunning_ && available>0);
