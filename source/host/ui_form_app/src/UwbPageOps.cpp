@@ -2307,7 +2307,7 @@ void AppWindow::onSendUwbClicked(){
   tip->setWordWrap(true);
   root->addWidget(tip);
 
-  auto* descLabel = new QLabel(QStringLiteral("UWB命令定义：0 关闭UWB，1 reset->idle，2 授时主机，3 授时从机，4 测距发起端，5 测距接收端。另有 BROD 广播参数 7 开启Wi-Fi、8 关闭Wi-Fi、9 重启TCP、10 关闭TCP，均发送给所有在线设备。原有单次/一键测距流程保留。"), content);
+  auto* descLabel = new QLabel(QStringLiteral("UWB命令定义：0 关闭UWB，1 恢复默认角色，2 授时主机，3 授时从机，测距仅使用 V2。另有 BROD 广播参数 7 开启Wi-Fi、8 关闭Wi-Fi、9 重启TCP、10 关闭TCP，均发送给所有在线设备。原有单次/一键测距流程保留。"), content);
   descLabel->setWordWrap(true);
   root->addWidget(descLabel);
 
@@ -2325,12 +2325,10 @@ void AppWindow::onSendUwbClicked(){
   auto* senderCombo = new QComboBox(content);
   auto* targetCombo = new QComboBox(content);
   auto* targetEdit = new QLineEdit(content);
-  auto* flagSpin = new QSpinBox(content);
+  auto* flagSpin = new QComboBox(content);
   auto* stationPriorityCheck = new QCheckBox(QStringLiteral("基站优先 + 随机6台"), content);
-  auto* parallelGroupsCheck = new QCheckBox(QStringLiteral("每组同时发送测距指令"), content);
-  auto* skipResetBeforeCheck = new QCheckBox(QStringLiteral("关闭测距前 reset"), content);
-  auto* skipResetAfterCheck = new QCheckBox(QStringLiteral("关闭测距后 reset"), content);
-  auto* parallelHintLabel = new QLabel(QStringLiteral("不勾选：每组每一对按顺序测距；勾选：同一轮内各组按50ms间隔并发发送。"), content);
+  auto* parallelGroupsCheck = new QCheckBox(QStringLiteral("按固定信道分组排程"), content);
+  auto* parallelHintLabel = new QLabel(QStringLiteral("不勾选：每组每一对按顺序测距；勾选：按信道分组，V2 逐对串行测距。"), content);
   auto* stationHintLabel = new QLabel(content);
   auto* remainParaEdit = new QLineEdit(content);
   auto* statusLabel = new QLabel(content);
@@ -2338,19 +2336,13 @@ void AppWindow::onSendUwbClicked(){
   targetCombo->setEditable(false);
   targetCombo->addItem(QStringLiteral("不指定目标(发送 0/1 时可用)"), QString());
   targetEdit->setPlaceholderText(QStringLiteral("手动输入目标UUID，优先于下拉框，例如 123456"));
-  flagSpin->setRange(0, 10);
-  flagSpin->setValue(4);
-  flagSpin->setToolTip(QStringLiteral("0-5 作为 UWB 命令码；7-10 作为 BROD 广播参数（Wi-Fi/TCP 控制）。"));
+  for(int code : {0,1,2,3,6,7,8,9,10})flagSpin->addItem(describeUwbCommand(code),code);
+  flagSpin->setCurrentIndex(4);
+  flagSpin->setToolTip(QStringLiteral("0-3、6 作为 UWB 命令码；7-10 作为 BROD 广播参数（Wi-Fi/TCP 控制）。"));
   stationPriorityCheck->setChecked(false);
   stationPriorityCheck->setToolTip(QStringLiteral("勾选后，一键测距仍沿用默认自动流程，只是会缩小测距任务集合：优先包含与已记录基站相关的设备对，并补充随机设备对。"));
   parallelGroupsCheck->setChecked(false);
-  parallelGroupsCheck->setToolTip(QStringLiteral("不勾选时按顺序逐对测距，勾选后同一轮各组按50ms间隔并发发送。"));
-  skipResetBeforeCheck->setChecked(true);
-  skipResetAfterCheck->setChecked(true);
-  skipResetBeforeCheck->setEnabled(false);
-  skipResetAfterCheck->setEnabled(false);
-  skipResetBeforeCheck->setToolTip(QStringLiteral("当前版本已取消测距前双端 reset 逻辑。"));
-  skipResetAfterCheck->setToolTip(QStringLiteral("当前版本已取消测距后双端 reset 逻辑。"));
+  parallelGroupsCheck->setToolTip(QStringLiteral("不勾选时按顺序逐对测距，勾选后按信道分组，V2 逐对串行测距。"));
   parallelHintLabel->setWordWrap(true);
   stationHintLabel->setWordWrap(true);
   remainParaEdit->setPlaceholderText(QStringLiteral("可输入十进制或 0x 前缀十六进制；测距信道常用 0/2/4/5"));
@@ -2577,7 +2569,7 @@ void AppWindow::onSendUwbClicked(){
             .arg(devices.size())
             .arg(activeSchedule.size())
             .arg(roundCount)
-            .arg(sendGroupsInParallel ? QStringLiteral("固定通道分组并发") : QStringLiteral("按组合顺序逐对测距")));
+            .arg(sendGroupsInParallel ? QStringLiteral("固定通道分组排程") : QStringLiteral("按组合顺序逐对测距")));
       parallelHintLabel->setText(sendGroupsInParallel
         ? QStringLiteral("已勾选：会先排除基站，再把其余设备固定分到 1/2/3/4 四个通道组；每轮每个通道只发送本组 1 对设备，组内只和同组设备测距。")
         : QStringLiteral("未勾选：严格按组合顺序逐对测距，例如 a-b, a-c, a-d, b-c, b-d, c-d。"));
@@ -2786,11 +2778,9 @@ void AppWindow::onSendUwbClicked(){
   form->addRow(QStringLiteral("发送对象:"), senderCombo);
   form->addRow(QStringLiteral("测距对象下拉:"), targetCombo);
   form->addRow(QStringLiteral("测距对象手填:"), targetEdit);
-  form->addRow(QStringLiteral("UWB命令码(0-5) / BROD参数(7-10):"), flagSpin);
+  form->addRow(QStringLiteral("UWB命令码(0-3、6) / BROD参数(7-10):"), flagSpin);
   form->addRow(QStringLiteral("一键策略:"), stationPriorityCheck);
   form->addRow(QStringLiteral("发送方式:"), parallelGroupsCheck);
-  form->addRow(QStringLiteral("流程开关:"), skipResetBeforeCheck);
-  form->addRow(QStringLiteral(""), skipResetAfterCheck);
   form->addRow(QStringLiteral("测距信道:"), remainParaEdit);
   root->addLayout(form);
   root->addWidget(parallelHintLabel);
@@ -2831,11 +2821,9 @@ void AppWindow::onSendUwbClicked(){
     const char* text;
   } commandButtons[] = {
     {0, "0 关闭UWB"},
-    {1, "1 reset->idle"},
+    {1, "1 恢复默认角色"},
     {2, "2 授时主机"},
     {3, "3 授时从机"},
-    {4, "4 测距发起端"},
-    {5, "5 测距接收端"},
     {7, "BROD 7 开启Wi-Fi"},
     {8, "BROD 8 关闭Wi-Fi"},
     {9, "BROD 9 重启TCP"},
@@ -3146,7 +3134,7 @@ void AppWindow::onSendUwbClicked(){
 
   QObject::connect(closeBtn, &QPushButton::clicked, dlg, &QDialog::close);
 
-  QObject::connect(singleSendBtn, &QPushButton::clicked, dlg, [this, dlg, senderCombo, targetCombo, targetEdit, skipResetBeforeCheck, skipResetAfterCheck, parseMeasureChannel]() {
+  QObject::connect(singleSendBtn, &QPushButton::clicked, dlg, [this, dlg, senderCombo, targetCombo, targetEdit, parseMeasureChannel]() {
     const QString senderIp = senderCombo->currentData().toString();
     const QString senderUuid = normalizeUuid6(senderCombo->currentData(Qt::UserRole + 1).toString());
     QString targetUuid = normalizeUuid6(targetEdit->text());
@@ -3168,46 +3156,9 @@ void AppWindow::onSendUwbClicked(){
       return;
     }
 
-    quint32 senderAddr = 0;
-    const bool okAddr = parseUuidAddr24(senderUuid, &senderAddr);
-    if (!okAddr) {
-      showSafeWarning(dlg, QStringLiteral("参数错误"), QStringLiteral("发送对象 UUID 地址解析失败。"));
-      return;
+    if(uwbAutoSessionActive_ || fusionSampling_ || calibrationSessionActive_ || tunnelMeasuring_ || residentReceive_){
+      showSafeWarning(dlg,tr("测距忙"),tr("请等待当前任务完成"));return;
     }
-
-    auto waitMs = [](int delayMs) {
-      if (delayMs <= 0) return;
-      QEventLoop delayLoop;
-      QTimer::singleShot(delayMs, &delayLoop, &QEventLoop::quit);
-      delayLoop.exec();
-    };
-
-    auto sendPairReset = [this, &waitMs](const QString& phase,
-                                         const UwbDeviceEntry& first,
-                                         const UwbDeviceEntry& second,
-                                         QString* errorMessage) {
-      appendUwbLog(QStringLiteral("[UWB] %1执行双端 reset：%2、%3")
-        .arg(phase)
-        .arg(first.uuid6)
-        .arg(second.uuid6));
-
-      QString sendError;
-      if (!sendUwbCommand(first.ip, first.uuid6, 1, &sendError)) {
-        if (errorMessage) *errorMessage = QStringLiteral("%1 reset %2 失败：%3").arg(phase, first.uuid6, sendError);
-        return false;
-      }
-      waitMs(50);
-      if (!sendUwbCommand(second.ip, second.uuid6, 1, &sendError)) {
-        if (errorMessage) *errorMessage = QStringLiteral("%1 reset %2 失败：%3").arg(phase, second.uuid6, sendError);
-        return false;
-      }
-      waitMs(50);
-      return true;
-    };
-
-    const UwbDeviceEntry senderDevice{senderIp, senderUuid};
-    const UwbDeviceEntry targetDevice{targetIp, targetUuid};
-    QString errorMessage;
     quint8 measureChannel = 0;
     QString channelError;
     if (!parseMeasureChannel(&measureChannel, &channelError)) {
@@ -3215,47 +3166,14 @@ void AppWindow::onSendUwbClicked(){
       return;
     }
     beginSingleUwbMeasureWait(senderIp, senderUuid, targetIp, targetUuid);
-    clearCachedUwbResult(targetIp, senderAddr);
-
-    appendUwbLog(QStringLiteral("[UWB] 单次测距角色 -> 主机=%1 | 从机=%2 | channel=%3")
-      .arg(senderDevice.uuid6, targetDevice.uuid6, QString::number(measureChannel)));
-    appendUwbLog(QStringLiteral("[UWB] 当前版本已取消测距前双端 reset：主机=%1 | 从机=%2")
-      .arg(senderDevice.uuid6, targetDevice.uuid6));
-
-    const qint64 totalStartMs = QDateTime::currentMSecsSinceEpoch();
-    const QString requestToken = QString::number(totalStartMs);
-    qint64 resultBackendMs = 0;
-    qint64 resultUiMs = 0;
-    constexpr int kSingleMeasureHostSendDelayMs = 20;
-
-    const QString responderRequestId = QStringLiteral("ui-single-uwb-responder-") + requestToken;
-    appendUwbLog(QStringLiteral("[UWB] 下发接收端命令 -> 从机=%1 | 主机=%2 | channel=%3")
-      .arg(targetDevice.uuid6, senderDevice.uuid6, QString::number(measureChannel)));
-    if (!sendUwbCommandWithRequestId(targetIp, QString(), 5, measureChannel, responderRequestId, &errorMessage)) {
-      clearSingleUwbMeasureWait();
-      showSafeWarning(dlg, QStringLiteral("发送失败"), QStringLiteral("配置测距接收端失败：%1").arg(errorMessage));
-      return;
-    }
-    appendUwbLog(QStringLiteral("[UWB] 从机命令已发送，继续下发主机命令。"));
-    waitMs(kSingleMeasureHostSendDelayMs);
-
-    const QString initiatorRequestId = QStringLiteral("ui-single-uwb-initiator-") + requestToken;
-    appendUwbLog(QStringLiteral("[UWB] 下发发起端命令 -> 主机=%1 | 从机=%2 | channel=%3")
-      .arg(senderDevice.uuid6, targetDevice.uuid6, QString::number(measureChannel)));
-    if (!sendUwbCommandWithRequestId(senderIp, targetUuid, 4, measureChannel, initiatorRequestId, &errorMessage)) {
-      clearSingleUwbMeasureWait();
-      showSafeWarning(dlg, QStringLiteral("发送失败"), QStringLiteral("配置测距发起端失败：%1").arg(errorMessage));
-      return;
-    }
-
-    double distance = -100.0;
+    double distance=0;
+    qint64 received=0;
     QString reason;
-    const bool gotResult = waitForUwbResult(targetIp, senderAddr, 5000, &distance, &reason, &resultBackendMs, &resultUiMs);
-
-    QString cleanupError;
-    const bool cleanupOk = true;
-    appendUwbLog(QStringLiteral("[UWB] 当前版本已取消测距后双端 reset：%1、%2").arg(senderDevice.uuid6, targetDevice.uuid6));
-
+    const QPointer<QDialog> guard(dlg);
+    const bool gotResult=measureResidentPair({senderIp,senderUuid},{targetIp,targetUuid},measureChannel,false,
+        distance,received,reason,[guard]{return guard && guard->isVisible();});
+    clearSingleUwbMeasureWait();
+    if(!guard)return;
     if (!gotResult) {
       sendUwbMeasureDoneNotification(false,
         2,
@@ -3263,10 +3181,7 @@ void AppWindow::onSendUwbClicked(){
         QStringLiteral("ui-single-uwb-measure-done-failed"),
         QStringLiteral("UWB"),
         QStringLiteral("单次测距结束"));
-      const QString message = cleanupOk || cleanupError.isEmpty()
-        ? reason
-        : QStringLiteral("%1\n收尾 reset 失败：%2").arg(reason, cleanupError);
-      showSafeWarning(dlg, QStringLiteral("测距失败"), message);
+      showSafeWarning(dlg, QStringLiteral("测距失败"), reason);
       return;
     }
 
@@ -3279,9 +3194,6 @@ void AppWindow::onSendUwbClicked(){
 
     QString resultMessage = QStringLiteral("distance=%1")
       .arg(QString::number(distance, 'f', 6));
-    if (!cleanupOk && !cleanupError.isEmpty()) {
-      resultMessage += QStringLiteral("\n收尾 reset 失败：%1").arg(cleanupError);
-    }
     showSafeInformation(dlg, QStringLiteral("测距完成"), resultMessage);
   });
 
@@ -3290,7 +3202,7 @@ void AppWindow::onSendUwbClicked(){
     const QString senderUuid = normalizeUuid6(senderCombo->currentData(Qt::UserRole + 1).toString());
     QString targetUuid = normalizeUuid6(targetEdit->text());
     if (targetUuid.isEmpty()) targetUuid = normalizeUuid6(targetCombo->currentData().toString());
-    const quint16 flag = static_cast<quint16>(flagSpin->value());
+    const quint16 flag = static_cast<quint16>(flagSpin->currentData().toInt());
     if (flag >= 7 && flag <= 10) {
       const QString requestId = QStringLiteral("ui-uwb-brod-%1").arg(flag);
       const bool ok = sendStructuredSensorAtCommandRequest(
@@ -3313,10 +3225,6 @@ void AppWindow::onSendUwbClicked(){
       return;
     }
     if (targetUuid.isEmpty() && flag <= 1) targetUuid = senderUuid;
-    if (targetUuid.isEmpty() && flag == 4) {
-      showSafeWarning(dlg, QStringLiteral("参数缺失"), QStringLiteral("当前命令需要目标 UUID。"));
-      return;
-    }
     if (!parseMeasureChannel(&measureChannel, &channelError)) {
       showSafeWarning(dlg, QStringLiteral("参数错误"), channelError);
       return;
@@ -3337,12 +3245,12 @@ void AppWindow::onSendUwbClicked(){
         .arg(QString::number(measureChannel)));
   });
 
-      QObject::connect(autoSendBtn, &QPushButton::clicked, dlg, [this, dlg, devices, flagSpin, stationPriorityCheck, parallelGroupsCheck, skipResetBeforeCheck, skipResetAfterCheck, buildStationPrioritySchedule, parseMeasureChannel, appendAutoUwbPlanSummary, collectKnownStationOnlineState, buildKnownStationFirstFullSchedule]() {
+      QObject::connect(autoSendBtn, &QPushButton::clicked, dlg, [this, dlg, devices, flagSpin, stationPriorityCheck, parallelGroupsCheck, buildStationPrioritySchedule, parseMeasureChannel, appendAutoUwbPlanSummary, collectKnownStationOnlineState, buildKnownStationFirstFullSchedule]() {
     if (devices.size() < 2) {
       showSafeWarning(dlg, QStringLiteral("设备数量不符"), QStringLiteral("一键发送测距至少需要 2 台已获取 UUID 的在线设备。"));
       return;
     }
-    const quint16 flag = static_cast<quint16>(flagSpin->value());
+    const quint16 flag = static_cast<quint16>(flagSpin->currentData().toInt());
     if (flag >= 7 && flag <= 10) {
       showSafeWarning(dlg, QStringLiteral("命令类型不适用"), QStringLiteral("BROD 7-10 请使用上方对应的广播控制按钮或“发送标志位参数”。"));
       return;
@@ -3394,7 +3302,7 @@ void AppWindow::onSendUwbClicked(){
                 noteLines << QStringLiteral("以下已知基站当前不在线，已自动跳过：%1").arg(offlineStationUuids.join(QStringLiteral(", ")));
               }
               if (sendGroupsInParallel) {
-                noteLines << QStringLiteral("本次为了让基站相关任务优先完成，将按顺序逐对执行，不使用固定通道分组并发。");
+                noteLines << QStringLiteral("本次为了让基站相关任务优先完成，将按顺序逐对执行，不使用固定通道分组排程。");
               }
 
               appendAutoUwbPlanSummary();

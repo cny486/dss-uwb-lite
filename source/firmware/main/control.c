@@ -377,18 +377,7 @@ void uwb_control(uint64_t para)
         return;
     }
     
-    if (command_code == 7 && !target_addr && !requested_channel && (para >> 40)) {
-        uwb_fast_report(para >> 40, 1, 0);
-        return;
-    }
-    if (uwb_fast_valid(para)) {
-        if (esp_event_post_to(dw1000_loop_handle, DW1000_EVENT_BASE, RESET_AND_REINIT_DW1000,
-                              &para, sizeof(para), pdMS_TO_TICKS(10)) != ESP_OK) {
-            uwb_fast_report(para >> 40, command_code < 20000 ? 4 : 5, 0);
-            system_state_post(&(system_event_t){.id = SYS_EVT_UWB_MODE_APPLIED, .arg0 = UWB_STATUS_IDLE}, 0);
-        }
-        return;
-    }
+    // Only radio power, reset, time sync and diagnostics remain on CMD_UWB.
     switch (command_code) {
         case 0: // deinit uwb
             /* SWITCHING maps to the legacy DISABLED status. Always queue
@@ -456,44 +445,6 @@ void uwb_control(uint64_t para)
                     (unsigned)requested_channel);
             } else {
                 printf("uwb_control: ctrl slave switch failed\n");
-            }
-            break;
-
-        case 4: // 进入测距发起端
-            mode_switch_request = para;
-            uwb_note_ranging_command_received(command_code, target_addr);
-            if (esp_event_post_to(
-                dw1000_loop_handle,
-                DW1000_EVENT_BASE,
-                RESET_AND_REINIT_DW1000,
-                &mode_switch_request,
-                sizeof(mode_switch_request),
-                pdMS_TO_TICKS(10)
-            ) == ESP_OK) {
-                printf("uwb_control: switch to ranging master queued, target_addr=0x%04X, channel=%u\n",
-                    target_addr,
-                    (unsigned)requested_channel);
-            } else {
-                printf("uwb_control: ranging master switch failed\n");
-            }
-            break;
-
-        case 5: // 进入测距接收端
-            mode_switch_request = para;
-            uwb_note_ranging_command_received(command_code, target_addr);
-            if (esp_event_post_to(
-                dw1000_loop_handle,
-                DW1000_EVENT_BASE,
-                RESET_AND_REINIT_DW1000,
-                &mode_switch_request,
-                sizeof(mode_switch_request),
-                pdMS_TO_TICKS(10)
-            ) == ESP_OK) {
-                printf("uwb_control: switch to ranging slave queued, target_addr=0x%04X, channel=%u\n",
-                    target_addr,
-                    (unsigned)requested_channel);
-            } else {
-                printf("uwb_control: ranging slave switch failed\n");
             }
             break;
 

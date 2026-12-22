@@ -7082,11 +7082,11 @@ void SplitBackendServer::act_set_uwb_calibration_mode(const std::string& id, con
   }
   {
     std::lock_guard<std::mutex> lock(map_mtx_);
-    resident_reset_locked();
+    if(uwb_calibration_mode_active_.load()!=active)resident_pending_={};
+    uwb_calibration_mode_deadline_ms_.store(active ? epoch_ms_now()+ttlMs : 0);
     uwb_calibration_mode_active_.store(active);
   }
-  const int64_t deadlineMs = active ? (epoch_ms_now() + ttlMs) : 0;
-  uwb_calibration_mode_deadline_ms_.store(deadlineMs);
+  const int64_t deadlineMs = uwb_calibration_mode_deadline_ms_.load();
   uwb_range_logger_.write_line(active
     ? u8"[\u81ea\u52a8\u6807\u5b9a] \u6536\u5230 MODE \u6307\u4ee4，\u8fdb\u5165\u6807\u5b9a\u6a21\u5f0f，\u7b49\u5f85\u6863\u4f4d\u7ed1\u5b9a..."
     : u8"[\u81ea\u52a8\u6807\u5b9a] \u6536\u5230END2\u6307\u4ee4，\u6807\u5b9a\u6d41\u7a0b\u5f7b\u5e95\u7ed3\u675f\u3002");

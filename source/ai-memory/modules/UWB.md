@@ -1,4 +1,8 @@
-# UWB-001 · 常驻单站测距
+# UWB-002 · 全业务常驻单站测距
+
+替代下文 UWB-001 的可选模式。Qt 统一使用 ResidentRound.inc 的 measureResidentPair，按计划逐组传入主从端、信道和标定状态；标定 N=1，普通 N/F/T 使用工作区参数。后端 resident.inc 仅在角色与信道匹配时复用，切工程、标定或取消时尝试释放，返回报表所需双端地址、时间、代次及距离。固件仅允许 V2 发起测距，保留非测距控制。详见[协议](../../RANGING.md)及[验证](../verification/UWB-002.md)。
+
+## UWB-001 · 历史基线
 
 入口为 Qt FusionPages.inc 中默认关闭的 Fusion/resident，优先于旧快轮；TunnelPages.cpp 及 ResidentRound.inc 负责逐站等待、推进补测与原有融合报表，单独设备对、标定仍走旧路径。周期下限 200 ms，不保证有效定位频率。每站 T 为固件总时限，不等于 Qt 的冷启动看门狗。
 

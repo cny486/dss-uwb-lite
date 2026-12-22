@@ -611,18 +611,11 @@ private:
     std::function<bool(int)> stationAvailable;
   };
 
-  QHash<QString,QString> fastSessions_, fastCapable_;
-  QSet<QString> fastParticipants_;
-  std::function<void(const QJsonObject&, qint64)> fastReceive_;
-  std::function<void(const QJsonObject&, qint64)> residentReceive_;
-  void runResidentRound(const QVector<UwbDeviceEntry>&, const QVector<AutoUwbScheduleItem>&,
-                        const UwbSerialPairControl&, UwbAutoRunReport&,
-                        const std::function<void(int,const QString&)>&);
-  int fastSequence_ = 0;
+  QHash<QString,QString> fastSessions_;
+  std::function<bool(const QJsonObject&, qint64)> residentReceive_;
+  bool measureResidentPair(const UwbDeviceEntry&,const UwbDeviceEntry&,int,bool,double&,qint64&,
+                           QString&,const std::function<bool()>&);
   bool fastScheduled_ = false;
-  bool runFastRound(const QVector<UwbDeviceEntry>&, const QVector<AutoUwbScheduleItem>&,
-                    const UwbSerialPairControl&, UwbAutoRunReport&,
-                    const std::function<void(int,const QString&)>&);
 
   struct AutoUwbRetryContext {
     QString senderIp;

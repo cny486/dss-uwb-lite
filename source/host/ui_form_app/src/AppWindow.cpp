@@ -7163,8 +7163,6 @@ QString AppWindow::describeUwbCommand(quint16 commandCode) const {
     case 1: return QStringLiteral("1: reset -> idle");
     case 2: return QStringLiteral("2: 进入授时主机");
     case 3: return QStringLiteral("3: 进入授时从机");
-    case 4: return QStringLiteral("4: 进入测距发起端");
-    case 5: return QStringLiteral("5: 进入测距接收端");
     case 6: return QStringLiteral("6: 调试查询当前配置");
     case 7: return QStringLiteral("BROD 7: 开启 Wi-Fi");
     case 8: return QStringLiteral("BROD 8: 关闭 Wi-Fi");
@@ -7295,6 +7293,7 @@ bool AppWindow::sendUwbCommandWithRequestId(const QString& senderIp,
                                             quint32 channelValue,
                                             const QString& requestId,
                                             QString* errorMessage) {
+  if(commandCode>3 && commandCode!=6){if(errorMessage)*errorMessage=tr("测距只支持 V2，请使用单次或自动测距。");return false;}
   const QString normalizedTargetUuid = normalizeUuid6(targetUuid);
   auto fail = [this, errorMessage](const QString& msg) {
     if (errorMessage) *errorMessage = msg;
@@ -7308,20 +7307,15 @@ bool AppWindow::sendUwbCommandWithRequestId(const QString& senderIp,
     return fail(QStringLiteral("[UWB] 发送失败：测距信道必须在 0-255 范围内"));
   }
 
-  const bool requireTargetAddr = (commandCode == 4);
   const quint8 channel = static_cast<quint8>(channelValue & 0xFFu);
   quint32 targetAddr24 = 0;
   quint16 targetAddr = 0;
-  if (commandCode == 5) {
-    targetAddr24 = 0;
-    targetAddr = 0;
-  } else if (!normalizedTargetUuid.isEmpty()) {
+  if (!normalizedTargetUuid.isEmpty()) {
     if (!parseUuidAddr24(normalizedTargetUuid, &targetAddr24)) {
       return fail(QStringLiteral("[UWB] 发送失败：目标UUID必须能解析出后6位地址"));
     }
     targetAddr = static_cast<quint16>(targetAddr24 & 0xFFFFu);
-  } else if (requireTargetAddr) {
-    return fail(QStringLiteral("[UWB] 发送失败：当前命令需要目标UUID/地址"));
+
   }
 
   if(!projectRoot_.isEmpty()){
@@ -8497,22 +8491,19 @@ void AppWindow::runAutoUwbRanging(const QVector<UwbDeviceEntry>& devices,
     return;
   }
 
-  constexpr quint16 kResetFlag = 1;
-  constexpr quint16 kPollFlag = 4;
-  constexpr quint16 kRespFlag = 5;
-  constexpr int kMaxUwbFailureCount = 3;
-  constexpr int kMaxUwbAttempts = kMaxUwbFailureCount;
-  // 单次测距实测约 300ms，这里只保留必要的发送节流，避免 UI 侧保守等待把单次任务拉长到接近 1s。
-  constexpr int kGroupSendGapMs = 20;
-  constexpr int kCommandGapMs = 20;
-  constexpr int kResultTimeoutMs = 5000;
+  const bool calibration = fusionSampling_ || calibrationSessionActive_;
+  const auto requestEpoch=projectEpoch_;
+  if (residentReceive_ || uwbAutoSessionActive_ || singleUwbMeasureWait_.active) {
+    if(reportOut)reportOut->note=tr("已有测距任务");
+    return;
+  }
 
   const bool useCustomSchedule = !scheduleOverride.isEmpty();
   const QVector<AutoUwbScheduleItem> schedule = useCustomSchedule
     ? scheduleOverride
     : (sendGroupsInParallel ? buildParallelAutoUwbSchedule(devices) : buildSequentialAutoUwbSchedule(devices.size()));
   const QString effectiveDescription = scheduleDescription.isEmpty()
-    ? (sendGroupsInParallel ? QStringLiteral("固定通道分组并发") : QStringLiteral("按组合顺序逐对测距"))
+    ? (sendGroupsInParallel ? QStringLiteral("分信道排程 · V2 串行") : QStringLiteral("按组合顺序逐对测距"))
     : scheduleDescription;
   if (schedule.isEmpty()) {
     if (reportOut) {
@@ -8566,19 +8557,6 @@ void AppWindow::runAutoUwbRanging(const QVector<UwbDeviceEntry>& devices,
       QEventLoop pauseLoop;
       QTimer::singleShot(100, &pauseLoop, &QEventLoop::quit);
       pauseLoop.exec();
-    }
-  };
-
-  auto waitMs = [this, waitWhilePaused](int delayMs) {
-    int remainingMs = delayMs;
-    while (remainingMs > 0 && !uwbAutoCancelled_) {
-      waitWhilePaused();
-      if (uwbAutoCancelled_) return;
-      const int sliceMs = std::min(remainingMs, 100);
-      QEventLoop delayLoop;
-      QTimer::singleShot(sliceMs, &delayLoop, &QEventLoop::quit);
-      delayLoop.exec();
-      remainingMs -= sliceMs;
     }
   };
 
@@ -8662,8 +8640,8 @@ void AppWindow::runAutoUwbRanging(const QVector<UwbDeviceEntry>& devices,
   uwbAutoBoundaryControlMode_ = boundaryControlMode;
   clearAutoUwbRetryContexts();
   auto* feedbackDialog = uwbAutoFeedbackDialog_.data();
-  const QString preResetText = skipResetBefore ? QStringLiteral("已关闭测距前 reset") : QStringLiteral("每次尝试固定执行 reset AB");
-  const QString postResetText = skipResetAfter ? QStringLiteral("已关闭测距后 reset") : QStringLiteral("测距完成后再双端 reset");
+  const QString preResetText = tr("V2 按需配置角色");
+  const QString postResetText = tr("测距后保持常驻");
   if (!feedbackDialog) {
     feedbackDialog = new QDialog(this);
     feedbackDialog->setAttribute(Qt::WA_DeleteOnClose);
@@ -8785,7 +8763,7 @@ void AppWindow::runAutoUwbRanging(const QVector<UwbDeviceEntry>& devices,
   }
 
   if (uwbAutoFeedbackLabel_) {
-    uwbAutoFeedbackLabel_->setText(QStringLiteral("按两台一组显示测距结果。运行中可取消；%1，然后在 3 次重试内按 A->B、B->A、A->B 轮换主从方向发送测距指令；%2。任一环节累计失败 3 次即判定该组测距失败；同一发送端若连续 3 组失败，则本轮后续非基站任务自动跳过，但涉及基站的任务始终保留。")
+    uwbAutoFeedbackLabel_->setText(QStringLiteral("按两台一组显示测距结果。运行中可取消；%1，按计划逐对测距；%2。同一发送端若连续 3 组失败，则本轮后续非基站任务自动跳过，但涉及基站的任务始终保留。")
       .arg(preResetText)
       .arg(postResetText));
   }
@@ -9107,12 +9085,11 @@ void AppWindow::runAutoUwbRanging(const QVector<UwbDeviceEntry>& devices,
     return pair;
   };
 
-  auto configureAttemptDirection = [](RoundTaskState& task, int attempt) {
-    const bool swapDirection = (attempt % 2) == 0;
-    task.sender = swapDirection ? task.primaryTarget : task.primarySender;
-    task.target = swapDirection ? task.primarySender : task.primaryTarget;
-    task.senderAddr = swapDirection ? task.primaryTargetAddr : task.primarySenderAddr;
-    task.targetAddr = swapDirection ? task.primarySenderAddr : task.primaryTargetAddr;
+  auto configureAttemptDirection = [](RoundTaskState& task, int) {
+    task.sender=task.primarySender;
+    task.target=task.primaryTarget;
+    task.senderAddr = task.primarySenderAddr;
+    task.targetAddr = task.primaryTargetAddr;
     task.finalSenderUuid = task.sender ? task.sender->uuid6 : QString();
     task.finalTargetUuid = task.target ? task.target->uuid6 : QString();
   };
@@ -9180,268 +9157,12 @@ void AppWindow::runAutoUwbRanging(const QVector<UwbDeviceEntry>& devices,
     *reportOut = finalizedReport;
   };
 
-  auto preparePairBeforeMeasure = [](const QString&, const UwbDeviceEntry&, const UwbDeviceEntry&, QString*) {
-    return true;
-  };
-
-  auto resetSlaveAfterFailure = [this, sendGroupsInParallel](const QString& label,
-                                       const UwbDeviceEntry& slave,
-                                       int resetIndex,
-                                       QString* reason) {
-    Q_UNUSED(reason);
-    if (!sendGroupsInParallel) {
-      appendAutoUwbFeedback(QStringLiteral("[UWB_AUTO] %1 第%2次失败后准备重新执行完整流程，resp=%3")
-        .arg(label)
-        .arg(resetIndex)
-        .arg(slave.uuid6));
-    }
-    return true;
-  };
-
-  auto resetPairAfterMeasure = [this, waitMs, ensureSendingAllowed, kResetFlag, kCommandGapMs, skipResetAfter, sendGroupsInParallel](const QString& label,
-                                                                           const UwbDeviceEntry& first,
-                                                                           const UwbDeviceEntry& second,
-                                                                           QString* reason) {
-    if (skipResetAfter) {
-      if (!sendGroupsInParallel) {
-        appendAutoUwbFeedback(QStringLiteral("[UWB_AUTO] %1 已按设置跳过测距后双端 reset").arg(label));
-      }
-      return true;
-    }
-    if (!sendGroupsInParallel) {
-      appendAutoUwbFeedback(QStringLiteral("[UWB_AUTO] %1 测距结束后执行双端 reset：%2、%3")
-        .arg(label)
-        .arg(first.uuid6)
-        .arg(second.uuid6));
-    }
-
-    QString sendError;
-    if (!ensureSendingAllowed()) {
-      if (reason && reason->isEmpty()) *reason = QStringLiteral("用户取消");
-      return false;
-    }
-    if (!sendUwbCommand(first.ip, first.uuid6, kResetFlag, &sendError)) {
-      const QString msg = QStringLiteral("[UWB_AUTO] %1 收尾 reset %2 失败：%3")
-        .arg(label)
-        .arg(first.uuid6)
-        .arg(sendError);
-      appendAutoUwbFeedback(msg);
-      if (reason && reason->isEmpty()) *reason = msg;
-      return false;
-    }
-    waitMs(kCommandGapMs);
-
-    if (!ensureSendingAllowed()) {
-      if (reason && reason->isEmpty()) *reason = QStringLiteral("用户取消");
-      return false;
-    }
-    if (!sendUwbCommand(second.ip, second.uuid6, kResetFlag, &sendError)) {
-      const QString msg = QStringLiteral("[UWB_AUTO] %1 收尾 reset %2 失败：%3")
-        .arg(label)
-        .arg(second.uuid6)
-        .arg(sendError);
-      appendAutoUwbFeedback(msg);
-      if (reason && reason->isEmpty()) *reason = msg;
-      return false;
-    }
-    waitMs(kCommandGapMs);
-    return true;
-  };
-
-  auto sendMeasureAttempt = [this, &rangeFeedback, waitMs, ensureSendingAllowed, kResetFlag, kRespFlag, kPollFlag, kCommandGapMs, kResultTimeoutMs, kMaxUwbFailureCount, kMaxUwbAttempts, configureAttemptDirection, skipResetBefore, sendGroupsInParallel, describeParallelTask](RoundTaskState& task,
-                                                                                                                                   const QString& label,
-                                                                                                                                   int attempt,
-                                                                                                                                   quint8 currentMeasureChannel) {
-    QElapsedTimer attemptSendTimer;
-    attemptSendTimer.start();
-    if (!ensureSendingAllowed()) {
-      task.lastSendPhaseMs = attemptSendTimer.elapsed();
-      task.lastReason = QStringLiteral("用户取消");
-      return false;
-    }
-    configureAttemptDirection(task, attempt);
-    task.lastReason.clear();
-    task.sentThisAttempt = false;
-    task.retryLimitReached = false;
-
-    if (!task.sender || !task.target) {
-      task.lastSendPhaseMs = attemptSendTimer.elapsed();
-      task.lastReason = QStringLiteral("测距对象无效");
-      return false;
-    }
-
-    const UwbDeviceEntry currentSender = resolveCurrentUwbDevice(*task.sender);
-    const UwbDeviceEntry currentTarget = resolveCurrentUwbDevice(*task.target);
-    task.lastSenderIp = currentSender.ip;
-    task.lastTargetAddr = task.senderAddr;
-    if (rangeFeedback) {
-      rangeFeedback(task.scheduleItem.group,
-                    QStringLiteral("配置测距 · 第 %1/%2 次").arg(attempt).arg(kMaxUwbAttempts));
-    }
-
-    auto failAttempt = [this, &task, label, attempt, &attemptSendTimer, kMaxUwbFailureCount, sendGroupsInParallel, describeParallelTask](const QString& reason) {
-      task.lastSendPhaseMs = attemptSendTimer.elapsed();
-      task.lastReason = reason;
-      task.sentThisAttempt = false;
-      task.failureCount = std::min(task.failureCount + 1, kMaxUwbFailureCount);
-      task.retryLimitReached = task.failureCount >= kMaxUwbFailureCount;
-      appendAutoUwbFeedback(sendGroupsInParallel
-        ? QStringLiteral("[UWB_AUTO] %1 第%2次失败：%3（累计失败 %4/%5）")
-            .arg(describeParallelTask(task))
-            .arg(attempt)
-            .arg(reason)
-            .arg(task.failureCount)
-            .arg(kMaxUwbFailureCount)
-        : QStringLiteral("[UWB_AUTO] %1 发起端=%2 接收端=%3 第%4次失败：%5（累计失败 %6/%7）")
-            .arg(label)
-            .arg(task.finalSenderUuid)
-            .arg(task.finalTargetUuid)
-            .arg(attempt)
-            .arg(reason)
-            .arg(task.failureCount)
-            .arg(kMaxUwbFailureCount));
-      return false;
-    };
-
-    uwbAutoRetryContexts_.remove(currentSender.ip);
-    clearCachedUwbResult(currentTarget.ip, task.senderAddr);
-    appendAutoUwbFeedback(QStringLiteral("[UWB_AUTO] 当前 %1 和 %2，第%3次测试")
-      .arg(currentSender.uuid6)
-      .arg(currentTarget.uuid6)
-      .arg(attempt));
-
-    QString sendError;
-    if (!skipResetBefore) {
-      if (!ensureSendingAllowed()) return failAttempt(QStringLiteral("用户取消"));
-      if (!sendUwbCommand(currentSender.ip, currentSender.uuid6, kResetFlag, &sendError)) {
-        return failAttempt(QStringLiteral("reset 发起端失败：%1").arg(sendError));
-      }
-      waitMs(kCommandGapMs);
-
-      if (!ensureSendingAllowed()) return failAttempt(QStringLiteral("用户取消"));
-      if (!sendUwbCommand(currentTarget.ip, currentTarget.uuid6, kResetFlag, &sendError)) {
-        return failAttempt(QStringLiteral("reset 接收端失败：%1").arg(sendError));
-      }
-      waitMs(kCommandGapMs);
-    }
-
-    if (!ensureSendingAllowed()) return failAttempt(QStringLiteral("用户取消"));
-    if (!sendUwbCommand(currentTarget.ip, QString(), kRespFlag, currentMeasureChannel, &sendError)) {
-      return failAttempt(QStringLiteral("配置测距接收端失败：%1").arg(sendError));
-    }
-    waitMs(kCommandGapMs);
-
-    AutoUwbRetryContext context;
-    context.senderIp = currentTarget.ip;
-    context.senderUuid = currentTarget.uuid6;
-    context.targetIp = currentSender.ip;
-    context.targetUuid = currentSender.uuid6;
-    context.pollIp = currentSender.ip;
-    context.pollUuid = currentSender.uuid6;
-    context.responderIp = currentTarget.ip;
-    context.responderUuid = currentTarget.uuid6;
-    context.resultIp = currentTarget.ip;
-    context.resultTargetAddr = task.senderAddr;
-    context.targetAddr = task.senderAddr;
-    context.round = task.scheduleItem.round;
-    context.group = task.scheduleItem.group;
-    context.attempt = attempt;
-    context.deadlineMs = QDateTime::currentMSecsSinceEpoch() + kResultTimeoutMs;
-    context.failureCount = task.failureCount;
-    context.maxFailureCount = kMaxUwbFailureCount;
-    context.active = true;
-    uwbAutoRetryContexts_.insert(currentSender.ip, context);
-
-    if (!ensureSendingAllowed()) {
-      uwbAutoRetryContexts_.remove(currentSender.ip);
-      return failAttempt(QStringLiteral("用户取消"));
-    }
-    if (!sendUwbCommand(currentSender.ip, currentTarget.uuid6, kPollFlag, currentMeasureChannel, &sendError)) {
-      uwbAutoRetryContexts_.remove(currentSender.ip);
-      return failAttempt(QStringLiteral("配置测距发起端失败：%1").arg(sendError));
-    }
-
-    task.sentThisAttempt = true;
-    task.lastSendPhaseMs = attemptSendTimer.elapsed();
-    if (rangeFeedback) {
-      rangeFeedback(task.scheduleItem.group,
-                    QStringLiteral("等待回包 · 第 %1/%2 次").arg(attempt).arg(kMaxUwbAttempts));
-    }
-    return true;
-  };
-
-  auto waitMeasureAttempt = [this, kMaxUwbFailureCount, sendGroupsInParallel, describeParallelTask](RoundTaskState& task, const QString& label, int attempt) {
-    QElapsedTimer waitTimer;
-    waitTimer.start();
-    if (!task.sentThisAttempt) return false;
-
-    QString reason = QStringLiteral("等待测距结果超时");
-    double distance = -100.0;
-    const bool gotResult = waitForActiveAutoUwbResult(task.lastSenderIp, task.lastTargetAddr, &distance,
-                                                      &reason, &task.navigationReceivedMs);
-    int failureCountSnapshot = task.failureCount;
-    bool terminalFailure = false;
-    auto retryIt = uwbAutoRetryContexts_.find(task.lastSenderIp);
-    if (retryIt != uwbAutoRetryContexts_.end()) {
-      failureCountSnapshot = retryIt->failureCount;
-      terminalFailure = retryIt->terminalFailure;
-      if (terminalFailure && !retryIt->terminalReason.isEmpty()) reason = retryIt->terminalReason;
-    }
-    uwbAutoRetryContexts_.remove(task.lastSenderIp);
-
-    if (gotResult) {
-      task.success = true;
-      task.distance = distance;
-      task.resultAtMs = QDateTime::currentMSecsSinceEpoch();
-      task.failureCount = failureCountSnapshot;
-      task.lastWaitPhaseMs = waitTimer.elapsed();
-      return true;
-    }
-
-    task.lastWaitPhaseMs = waitTimer.elapsed();
-    if (uwbAutoCancelled_) return false;
-
-    task.failureCount = failureCountSnapshot;
-    if (!terminalFailure) {
-      ++task.failureCount;
-      if (task.failureCount >= kMaxUwbFailureCount) {
-        task.failureCount = kMaxUwbFailureCount;
-        terminalFailure = true;
-        if (reason.isEmpty()
-          || reason == QStringLiteral("等待测距结果超时")
-          || reason == QStringLiteral("收到距离=0，视为错误数据")
-          || reason == QStringLiteral("收到距离=-100")) {
-          reason = QStringLiteral("测距过程中累计失败已达%1次，停止继续重试").arg(kMaxUwbFailureCount);
-        }
-      }
-    }
-
-    task.retryLimitReached = terminalFailure;
-    task.lastReason = reason;
-    appendAutoUwbFeedback(sendGroupsInParallel
-      ? QStringLiteral("[UWB_AUTO] %1 第%2次失败：%3（累计失败 %4/%5）")
-          .arg(describeParallelTask(task))
-          .arg(attempt)
-          .arg(reason)
-          .arg(task.failureCount)
-          .arg(kMaxUwbFailureCount)
-      : QStringLiteral("[UWB_AUTO] %1 发起端=%2 接收端=%3 第%4次失败：%5（累计失败 %6/%7）")
-          .arg(label)
-          .arg(task.finalSenderUuid)
-          .arg(task.finalTargetUuid)
-          .arg(attempt)
-          .arg(reason)
-          .arg(task.failureCount)
-          .arg(kMaxUwbFailureCount));
-    return false;
-  };
-
     auto reportTaskSuccess = [this, &rangeFeedback, &tunnelRanges, &tunnelRangeTimes, appendSummary, markMainTaskCompleted, removeFailedPair, makeFailedPair, successMeasureCount, sendGroupsInParallel, describeParallelTask, describeTaskTiming, appendParallelChannelProgress](RoundTaskState& task,
                                                                                                                                const QString& label) {
     if (task.reported) return;
     removeFailedPair(makeFailedPair(task));
     ++(*successMeasureCount);
-    if (tunnelMeasuring_) {
+    {
       if (uwbViewDebugEnabled_)
         tracePosition("pair_result", {{"group", task.scheduleItem.group}, {"sender_ip", task.sender->ip},
             {"responder_ip", task.target->ip}, {"distance_m", task.distance}, {"result_ms", task.resultAtMs}});
@@ -9538,13 +9259,7 @@ void AppWindow::runAutoUwbRanging(const QVector<UwbDeviceEntry>& devices,
                                  failedMeasureCount,
                                  updateMainProgress,
                                  completedTaskKeys,
-                                 kMaxUwbAttempts,
-                                 measureChannel,
-                                 preparePairBeforeMeasure,
-                                 resetSlaveAfterFailure,
-                                 resetPairAfterMeasure,
-                                 sendMeasureAttempt,
-                                 waitMeasureAttempt,
+                                 measureChannel, calibration, requestEpoch,
                                  configureAttemptDirection](const FailedUwbPair& pair, int retryIndex) {
     appendAutoUwbFeedback(QStringLiteral("[UWB_RETRY] 第%1项开始：第%2轮 第%3组 %4 <-> %5")
       .arg(retryIndex)
@@ -9574,46 +9289,10 @@ void AppWindow::runAutoUwbRanging(const QVector<UwbDeviceEntry>& devices,
     task.finalSenderUuid = pair.senderUuid;
     task.finalTargetUuid = pair.targetUuid;
 
-    const QString label = QStringLiteral("补发任务%1：第%2轮 第%3组").arg(retryIndex).arg(pair.round).arg(pair.group);
-    for (int attempt = 1; attempt <= kMaxUwbAttempts && !success && lastReason.isEmpty(); ++attempt) {
-      if (uwbAutoCancelled_) break;
-
-      configureAttemptDirection(task, attempt);
-      finalSenderUuid = task.sender->uuid6;
-      finalTargetUuid = task.target->uuid6;
-      QString prepareReason;
-      if (!preparePairBeforeMeasure(label, sender, target, &prepareReason)) {
-        lastReason = prepareReason;
-        break;
-      }
-      const quint8 retryMeasureChannel = pair.measureChannel > 0 ? pair.measureChannel : measureChannel;
-      if (!sendMeasureAttempt(task, label, attempt, retryMeasureChannel)) {
-        lastReason = task.lastReason;
-      } else {
-        const bool gotResult = waitMeasureAttempt(task, label, attempt);
-        if (gotResult) {
-          success = true;
-          distance = task.distance;
-          break;
-        }
-        if (uwbAutoCancelled_) break;
-        lastReason = task.lastReason;
-      }
-
-      if (task.retryLimitReached) break;
-      if (!resetSlaveAfterFailure(label, *task.target, attempt, &lastReason)) break;
-    }
-
-    clearAutoUwbRetryContexts();
+    qint64 received=0;
+    success=measureResidentPair(sender,target,pair.measureChannel?pair.measureChannel:measureChannel,
+        calibration,distance,received,lastReason,[this,requestEpoch]{return !uwbAutoCancelled_ && projectEpoch_==requestEpoch;});
     if (uwbAutoCancelled_) return;
-
-    UwbDeviceEntry cleanupSender = resolveCurrentUwbDevice(sender);
-    UwbDeviceEntry cleanupTarget = resolveCurrentUwbDevice(target);
-    QElapsedTimer cleanupTimer;
-    cleanupTimer.start();
-    resetPairAfterMeasure(label, cleanupSender, cleanupTarget, &lastReason);
-    task.lastCleanupPhaseMs = cleanupTimer.elapsed();
-
     if (success) {
       ++(*successMeasureCount);
       if (*failedMeasureCount > 0) --(*failedMeasureCount);
@@ -9807,31 +9486,8 @@ void AppWindow::runAutoUwbRanging(const QVector<UwbDeviceEntry>& devices,
       uwbAutoCancelled_ = false;
     });
 
-  appendAutoUwbFeedback(QStringLiteral("[UWB_AUTO] 开始一键测距，流程：%1 -> B 设为测距接收端 -> A 设为测距发起端 -> %2；发送模式=%3")
-    .arg(skipResetBefore ? QStringLiteral("跳过测距前 reset") : QStringLiteral("reset AB"))
-    .arg(skipResetAfter ? QStringLiteral("跳过测距后 reset") : QStringLiteral("测距后双端 reset"))
-    .arg(effectiveDescription));
-  if (sendGroupsInParallel) {
-    QSet<int> plannedChannels;
-    for (const auto& item : schedule) {
-      if (item.measureChannel > 0) plannedChannels.insert(static_cast<int>(item.measureChannel));
-    }
-    QStringList channelTexts;
-    const QList<int> sortedChannels = plannedChannels.values();
-    for (int channelValue : sortedChannels) channelTexts << QString::number(channelValue);
-    appendAutoUwbFeedback(channelTexts.isEmpty()
-      ? QStringLiteral("[UWB_AUTO] 并发模式未指定固定信道，将沿用当前测距信道配置。")
-      : QStringLiteral("[UWB_AUTO] 并发模式信道策略：设备先固定分到各通道组，组内只做本组测距；每轮最多并发 %1 组，使用信道 %2。")
-          .arg(channelTexts.size())
-          .arg(channelTexts.join(QStringLiteral("/"))));
-    for (int channelValue : sortedChannels) {
-      appendAutoUwbFeedback(QStringLiteral("[UWB_AUTO] 通道%1进度：0/%2")
-        .arg(channelValue)
-        .arg(channelTaskCounts->value(channelValue, 0)));
-    }
-  }
-
-  if (!sendGroupsInParallel){
+  appendAutoUwbFeedback(tr("[UWB_AUTO] V2 串行测距：%1").arg(effectiveDescription));
+  {
     appendAutoUwbFeedback(useCustomSchedule
       ? QStringLiteral("[UWB_AUTO] 定制模式：按预设顺序逐对测距。")
       : QStringLiteral("[UWB_AUTO] 串行模式：按组合顺序逐对测距，例如 a-b, a-c, a-d, b-c, b-d, c-d"));
@@ -9846,12 +9502,7 @@ void AppWindow::runAutoUwbRanging(const QVector<UwbDeviceEntry>& devices,
       currentSerialRound = scheduleItem.round;
       ++serialIndex;
 
-      if (serialIndex > 1) {
-        appendAutoUwbFeedback(QStringLiteral("[UWB_AUTO] 串行任务%1 开始前等待 %2ms，确保前后两组测距指令留出间隔")
-          .arg(serialIndex)
-          .arg(kGroupSendGapMs));
-        waitMs(kGroupSendGapMs);
-      }
+      if(!ensureSendingAllowed() || requestEpoch!=projectEpoch_){uwbAutoCancelled_=true;break;}
       if (serialControl) {
         if (!serialControl->running()) break;
         if (!serialControl->stationAvailable(scheduleItem.group)) {
@@ -9912,36 +9563,17 @@ void AppWindow::runAutoUwbRanging(const QVector<UwbDeviceEntry>& devices,
         .arg(task.primarySender->uuid6)
         .arg(task.primaryTarget->uuid6));
 
-      for (int attempt = 1; attempt <= kMaxUwbAttempts && !task.success; ++attempt){
-        if (uwbAutoCancelled_ || (serialControl && (!serialControl->running() ||
-            !serialControl->stationAvailable(scheduleItem.group)))) break;
-        QString prepareReason;
-        if (!preparePairBeforeMeasure(label, *task.primarySender, *task.primaryTarget, &prepareReason)) {
-          task.lastReason = prepareReason;
-          break;
-        }
-        sendMeasureAttempt(task, label, attempt, measureChannel);
-        const bool gotResult = waitMeasureAttempt(task, label, attempt);
-        if (gotResult) break;
-        if (uwbAutoCancelled_) break;
-        if (task.retryLimitReached) break;
-        if (serialControl && (!serialControl->running() || !serialControl->stationAvailable(scheduleItem.group))) break;
-        if (!resetSlaveAfterFailure(label, *task.target, attempt, &task.lastReason)) break;
-        ++task.slaveResetCount;
-      }
-
-      clearAutoUwbRetryContexts();
+      if(rangeFeedback)rangeFeedback(scheduleItem.group,tr("V2 · 等待单站结果"));
+      QElapsedTimer timing;
+      timing.start();
+      const auto active=[&]{return !uwbAutoCancelled_ && requestEpoch==projectEpoch_ &&
+          (!serialControl || (serialControl->running() && serialControl->stationAvailable(scheduleItem.group)));};
+      task.success=measureResidentPair(*task.sender,*task.target,
+          scheduleItem.measureChannel?scheduleItem.measureChannel:measureChannel,calibration,
+          task.distance,task.navigationReceivedMs,task.lastReason,active);
+      task.lastWaitPhaseMs=timing.elapsed();
+      task.resultAtMs=QDateTime::currentMSecsSinceEpoch();
       if (uwbAutoCancelled_) break;
-
-      if (task.addressValid) {
-        UwbDeviceEntry cleanupSender = resolveCurrentUwbDevice(*task.primarySender);
-        UwbDeviceEntry cleanupTarget = resolveCurrentUwbDevice(*task.primaryTarget);
-        QElapsedTimer cleanupTimer;
-        cleanupTimer.start();
-        resetPairAfterMeasure(label, cleanupSender, cleanupTarget, &task.lastReason);
-        task.lastCleanupPhaseMs = cleanupTimer.elapsed();
-      }
-
       if (task.success){
         noteSenderTaskOutcome(task, true);
         reportTaskSuccess(task, label);
@@ -9967,178 +9599,6 @@ void AppWindow::runAutoUwbRanging(const QVector<UwbDeviceEntry>& devices,
     return;
   }
 
-  const int totalRounds = schedule.isEmpty() ? 0 : schedule.constLast().round;
-  for (int round = 1; round <= totalRounds; ++round){
-    if (uwbAutoCancelled_) break;
-
-    if (round > 1) {
-      appendAutoUwbFeedback(QStringLiteral("[UWB_AUTO] 第%1轮开始前等待 %2ms，确保前后两组测距指令留出间隔")
-        .arg(round)
-        .arg(kGroupSendGapMs));
-      waitMs(kGroupSendGapMs);
-    }
-
-    QVector<RoundTaskState> roundTasks;
-    for (const auto& scheduleItem : schedule){
-      if (scheduleItem.round != round) continue;
-
-      RoundTaskState task;
-      task.scheduleItem = scheduleItem;
-      task.primarySender = &devices[scheduleItem.senderIndex];
-      task.primaryTarget = &devices[scheduleItem.targetIndex];
-
-      bool senderAddrOk = false;
-      bool targetAddrOk = false;
-      task.primarySenderAddr = 0;
-      task.primaryTargetAddr = 0;
-      senderAddrOk = parseUuidAddr24(task.primarySender->uuid6, &task.primarySenderAddr);
-      targetAddrOk = parseUuidAddr24(task.primaryTarget->uuid6, &task.primaryTargetAddr);
-      task.addressValid = senderAddrOk && targetAddrOk;
-      task.finalSenderUuid = task.primarySender->uuid6;
-      task.finalTargetUuid = task.primaryTarget->uuid6;
-      configureAttemptDirection(task, 1);
-      if (!task.addressValid) task.lastReason = QStringLiteral("UUID 地址解析失败");
-      roundTasks.push_back(task);
-    }
-
-    if (roundTasks.isEmpty()) continue;
-
-    appendAutoUwbFeedback(QStringLiteral("[UWB_AUTO] 第%1轮开始，共%2组%3，组间延时%4ms")
-      .arg(round)
-      .arg(roundTasks.size())
-      .arg(sendGroupsInParallel ? QStringLiteral("并发发送") : QStringLiteral("顺序测距"))
-      .arg(kGroupSendGapMs));
-
-    QVector<int> pendingTasks;
-    for (int taskIndex = 0; taskIndex < roundTasks.size(); ++taskIndex){
-      auto& task = roundTasks[taskIndex];
-      if (!task.addressValid){
-        appendAutoUwbFeedback(QStringLiteral("[UWB_AUTO] 第%1轮 第%2组失败：UUID 地址解析失败，sender=%3 target=%4")
-          .arg(round)
-          .arg(task.scheduleItem.group)
-          .arg(task.primarySender->uuid6)
-          .arg(task.primaryTarget->uuid6));
-        continue;
-      }
-
-      if (shouldSkipSenderTask(task)) {
-        const QString label = QStringLiteral("第%1轮 第%2组").arg(round).arg(task.scheduleItem.group);
-        reportTaskSkipped(task,
-          label,
-          QStringLiteral("发送端连续 3 组失败，当前任务不含基站，主流程先跳过；该任务仍会进入失败项补发"),
-          true);
-        continue;
-      }
-
-      pendingTasks.push_back(taskIndex);
-    }
-
-    for (int attempt = 1; attempt <= kMaxUwbAttempts && !pendingTasks.isEmpty(); ++attempt){
-      if (uwbAutoCancelled_) break;
-
-      appendAutoUwbFeedback(QStringLiteral("[UWB_AUTO] 第%1轮开始第%2次%3，当前待处理%4组")
-        .arg(round)
-        .arg(attempt)
-        .arg(sendGroupsInParallel ? QStringLiteral("并发发送") : QStringLiteral("顺序测距"))
-        .arg(pendingTasks.size()));
-
-      QVector<int> nextPendingTasks;
-      QStringList pendingChannelTexts;
-      for (int taskIndex : pendingTasks) {
-        const auto& task = roundTasks[taskIndex];
-        pendingChannelTexts << QString::number(task.scheduleItem.measureChannel > 0 ? task.scheduleItem.measureChannel : measureChannel);
-      }
-      appendAutoUwbFeedback(QStringLiteral("[UWB_AUTO] 第%1轮 第%2次尝试，开始固定通道并发发送，共%3组，信道=%4")
-        .arg(round)
-        .arg(attempt)
-        .arg(pendingTasks.size())
-        .arg(pendingChannelTexts.join(QStringLiteral("/"))));
-
-      QVector<int> currentBatchTasks;
-      for (int pendingIndex = 0; pendingIndex < pendingTasks.size(); ++pendingIndex){
-        if (uwbAutoCancelled_) break;
-        auto& task = roundTasks[pendingTasks[pendingIndex]];
-        const QString label = QStringLiteral("第%1轮 第%2组").arg(round).arg(task.scheduleItem.group);
-        QString prepareReason;
-        if (!preparePairBeforeMeasure(label, *task.primarySender, *task.primaryTarget, &prepareReason)) {
-          task.lastReason = prepareReason;
-          continue;
-        }
-        const quint8 taskChannel = task.scheduleItem.measureChannel > 0 ? task.scheduleItem.measureChannel : measureChannel;
-        appendAutoUwbFeedback(QStringLiteral("[UWB_AUTO] 现在在测的是通道%1的%2和%3")
-          .arg(taskChannel)
-          .arg(task.primarySender->uuid6)
-          .arg(task.primaryTarget->uuid6));
-        sendMeasureAttempt(task, label, attempt, taskChannel);
-        currentBatchTasks.push_back(pendingTasks[pendingIndex]);
-        if (pendingIndex + 1 < pendingTasks.size()) waitMs(kGroupSendGapMs);
-      }
-
-      if (uwbAutoCancelled_) break;
-
-      for (int taskIndex : currentBatchTasks){
-        if (uwbAutoCancelled_) break;
-        auto& task = roundTasks[taskIndex];
-        const QString label = QStringLiteral("第%1轮 第%2组").arg(round).arg(task.scheduleItem.group);
-        const bool gotResult = waitMeasureAttempt(task, label, attempt);
-        if (gotResult) {
-          UwbDeviceEntry cleanupSender = resolveCurrentUwbDevice(*task.primarySender);
-          UwbDeviceEntry cleanupTarget = resolveCurrentUwbDevice(*task.primaryTarget);
-          QElapsedTimer cleanupTimer;
-          cleanupTimer.start();
-          resetPairAfterMeasure(label, cleanupSender, cleanupTarget, &task.lastReason);
-          task.lastCleanupPhaseMs = cleanupTimer.elapsed();
-          noteSenderTaskOutcome(task, true);
-          reportTaskSuccess(task, label);
-          continue;
-        }
-        if (uwbAutoCancelled_) break;
-        if (task.retryLimitReached) continue;
-        if (attempt < kMaxUwbAttempts && resetSlaveAfterFailure(label, *task.target, attempt, &task.lastReason)) {
-          ++task.slaveResetCount;
-          nextPendingTasks.push_back(taskIndex);
-        }
-      }
-
-      pendingTasks = nextPendingTasks;
-    }
-
-    clearAutoUwbRetryContexts();
-    if (uwbAutoCancelled_) break;
-
-    for (auto& task : roundTasks){
-      if (task.success){
-        continue;
-      }
-      const QString label = QStringLiteral("第%1轮 第%2组").arg(round).arg(task.scheduleItem.group);
-      if (task.addressValid) {
-        UwbDeviceEntry cleanupSender = resolveCurrentUwbDevice(*task.primarySender);
-        UwbDeviceEntry cleanupTarget = resolveCurrentUwbDevice(*task.primaryTarget);
-        QElapsedTimer cleanupTimer;
-        cleanupTimer.start();
-        resetPairAfterMeasure(label, cleanupSender, cleanupTarget, &task.lastReason);
-        task.lastCleanupPhaseMs = cleanupTimer.elapsed();
-      }
-      reportTaskFailure(task, label);
-    }
-
-    if (!waitAtRoundBoundary(round)) break;
-  }
-
-  clearAutoUwbRetryContexts();
-  if (uwbAutoCancelled_) appendAutoUwbFeedback(QStringLiteral("[UWB_AUTO] 已取消一键测距"));
-  else appendAutoUwbFeedback(QStringLiteral("[UWB_AUTO] 一键测距流程完成"));
-
-  sendUwbMeasureDoneNotification(!uwbAutoCancelled_ && failedPairs->isEmpty(),
-    sessionDeviceCount,
-    *successMeasureCount,
-    QStringLiteral("ui-auto-uwb-measure-parallel-finished"),
-    QStringLiteral("UWB_AUTO"),
-    QStringLiteral("一键测距结束"));
-
-  finishRunUi(uwbAutoCancelled_ ? ProgressVisualState::Warning : ProgressVisualState::Completed);
-  finalizeRunReport(failedPairs->isEmpty() ? QString() : QStringLiteral("仍有 %1 组失败项待补发").arg(failedPairs->size()));
-  uwbAutoCancelled_ = false;
 }
 
 void AppWindow::onSetSampleRateClicked(){
@@ -12522,8 +11982,8 @@ void AppWindow::onDisconnected(){
   lastSensorGeneration_.clear();
   otaFlashSession_.clear();
   for (auto& nav : navigation_) nav.interrupt(tr("后端连接中断"), navigationNow());
-  fastSessions_.clear();fastCapable_.clear();
-  if(!fastParticipants_.isEmpty()) {uwbAutoCancelled_=true;if(uwbWaitLoop_)uwbWaitLoop_->quit();}
+  fastSessions_.clear();
+  if(residentReceive_){uwbAutoCancelled_=true;if(uwbWaitLoop_)uwbWaitLoop_->quit();}
   projectReady_=false;projectEpoch_.clear();
   if (deviceSettingsPanel_) deviceSettingsPanel_->setBackendConnected(false);
   autoBatteryRequestQueue_.clear();
@@ -12852,11 +12312,6 @@ QString AppWindow::requestDebounceKey(const QJsonObject& o) const {
       action != QStringLiteral("list_devices")) {
     return QString();
   }
-  if (o.value("id").toString().startsWith("ufst-")) return {};
-  // Consecutive network rounds and targeted repeats can send identical
-  // reset, responder and poll packets inside the button debounce window.
-  if (!debugNetworkBatch_.isEmpty() && uwbAutoSessionActive_ &&
-      action == QStringLiteral("send_raw") && o.value("id") == QStringLiteral("ui-send-uwb")) return {};
   QJsonObject normalized = o;
   normalized.remove(QStringLiteral("id"));
   return action + QStringLiteral("|") + QString::fromUtf8(QJsonDocument(normalized).toJson(QJsonDocument::Compact));
@@ -14580,26 +14035,14 @@ void AppWindow::processPendingSocketMessages(){
         const bool online=d["state"].toString()=="connected";
         if(online || fastSessions_.value(ip).isEmpty() || fastSessions_.value(ip)==session){
           if(online)fastSessions_[ip]=session;else fastSessions_.remove(ip);
-          fastCapable_.remove(ip);
-          if(fastParticipants_.contains(ip)){uwbAutoCancelled_=true;if(uwbWaitLoop_)uwbWaitLoop_->quit();}
+          if(residentReceive_ && uwbWaitLoop_)uwbWaitLoop_->quit();
         }
       }
+      const qint64 rangeReceivedMs=ev=="uwb_v2" ? navigationNow() : 0;
       if(ev=="uwb_v2") {
-        if(residentReceive_)residentReceive_(o["data"].toObject(),navigationNow());
-        continue;
+        if(!residentReceive_ || !residentReceive_(o["data"].toObject(),rangeReceivedMs))continue;
+        if(uwbViewDebugEnabled_)tracePosition("backend_event", {{"type",ev},{"data",o["data"]}});
       }
-      if(residentReceive_ && (ev=="uwb_measure_feedback" || ev=="uwb_result" || ev=="uwb_fast"))continue;
-      const qint64 rangeReceivedMs = (ev=="uwb_result" || ev=="uwb_fast") ? navigationNow() : 0;
-      if (uwbViewDebugEnabled_ && (ev == "uwb_result" || ev == "uwb_fast" || ev == "uwb_measure_feedback"))
-        tracePosition("backend_event", {{"type", ev}, {"data", o["data"]}});
-      if(ev=="uwb_fast") {
-        const auto d=o["data"].toObject();const auto ip=d["ip"].toString(),session=d["session_id"].toString();
-        if(fastReceive_ && fastParticipants_.contains(ip) && projectAllows(ip) && lastSensors_.contains(ip) &&
-           d["epoch"].toString()==projectEpoch_ && !session.isEmpty() && fastSessions_.value(ip,session)==session)
-          fastReceive_(d, rangeReceivedMs);
-        continue;
-      }
-      if(!fastParticipants_.isEmpty() && (ev=="uwb_measure_feedback" || ev=="uwb_result"))continue;
       if (ev=="backend_ready"){ appendLog("backend_ready"); continue; }
       if (ev=="cpu_drift_status"){
         const QJsonObject data = o.value(QStringLiteral("data")).toObject();
@@ -15018,7 +14461,7 @@ void AppWindow::processPendingSocketMessages(){
         continue;
       }
       if (ev=="dat_frame_info"){ continue; }
-      if (ev=="uwb_result"){
+      if (ev=="uwb_v2"){
         const auto data = o.value("data").toObject();
         const QString ip = normalizeDeviceKey(data.value("ip").toString());
         const QString disp = ip_uuid_suffix_.value(ip, data.value("device").toString());

@@ -14,7 +14,24 @@ int main(void)
     p[11]=3; p[18]=0; CHECK(!v2_decode(p,19,&d));
     v2_request role = {7,0x89abcdef,0,V2_SLAVE,0,0,0};
     CHECK(v2_encode(p,role) && v2_decode(p,19,&d) && d.scope==role.scope);
+    for(unsigned op=V2_MASTER;op<=V2_SLAVE;op++) {
+        role.op=(uint8_t)op;
+        for(unsigned ch=0;ch<256;ch++) {
+            role.n=(uint8_t)ch;
+            const bool valid=ch<=5||ch==7;
+            CHECK(v2_role_channel(ch)==(valid?(ch?ch:4):0));
+            CHECK(v2_encode(p,role)==valid);
+            if(valid)CHECK(p[11]==ch);
+            p[11]=(uint8_t)ch;
+            CHECK(v2_decode(p,19,&d)==valid);
+            if(valid)CHECK(d.n==ch && d.scope==role.scope && d.op==op);
+        }
+    }
+    role.n=4;
     role.scope=0; CHECK(!v2_encode(p,role));
+    role.op=V2_QUERY; CHECK(!v2_encode(p,role));
+    role.op=V2_EXIT; CHECK(!v2_encode(p,role));
+    role.n=0; CHECK(v2_encode(p,role) && v2_decode(p,19,&d) && d.op==V2_EXIT);
     memcpy(p,"AT+\0V2RS",8);
     uint64_t payload=v2_payload(q.id,V2_RESULT,1.5f);
     for(unsigned i=0;i<8;i++) p[8+i]=(uint8_t)(payload>>(8*i));

@@ -565,16 +565,11 @@ private:
   std::map<std::string, uint8_t> recent_uwb_measure_channels_; // ip->last sent ranging channel
   std::string scope_epoch_,scope_id_;
   std::map<std::string,bool> scope_members_;
-  struct FastRequest {
-    uint64_t session;
-    unsigned id, role, peer, self;
-    std::string tail;
-  };
-  std::map<std::string,FastRequest> fast_requests_;
   struct ResidentEndpoint {
     std::string ip, uuid, session, identity;
     uint16_t address=0;
     unsigned role=0;
+    uint8_t channel=4;
     unsigned timeouts=0;
   };
   struct ResidentPending {
@@ -582,16 +577,18 @@ private:
     std::string token, epoch, tail;
     v2_request request{}, range{};
     bool target_active=false;
+    bool calibration=false;
     std::chrono::steady_clock::time_point deadline;
   } resident_pending_;
   std::map<std::string,ResidentEndpoint> resident_roles_;
+  std::map<std::string,ResidentEndpoint> resident_owned_;
+  bool resident_send_locked(const ResidentEndpoint&, v2_request&);
   uint32_t resident_seq_=0, resident_scope_=0;
   bool resident_current_locked(const ResidentEndpoint&);
   void resident_reset_locked();
   bool resident_next_locked();
   void resident_request(const std::string&,const simple_json::Value&);
   void parse_resident(const std::string&,uint64_t,const uint8_t*,size_t);
-  void parse_fast(const std::string&,uint64_t,const uint8_t*,size_t);
   std::map<std::string,unsigned> scope_pending_;
   std::map<std::string,UwbCalibrationEntry> scope_default_;
   bool scope_member_locked(const std::string&,unsigned);

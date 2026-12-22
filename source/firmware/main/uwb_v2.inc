@@ -6,7 +6,7 @@ static esp_timer_handle_t resident_timer;
 static v2_health resident_health;
 static struct {
     uint32_t epoch, scope, poll_rx;
-    uint8_t role, expected, attempt, count, misses;
+    uint8_t role, channel, expected, attempt, count, misses;
     v2_request job;
     int64_t deadline, next;
     float samples[7];
@@ -54,20 +54,25 @@ static bool resident_listen(void)
     return true;
 }
 
-static void resident_exit(void)
+static bool resident_exit(void)
 {
     uwb_dw1000_stop_activity();
-    if (s_uwb_radio_enabled) enter_uwb_rest_state();
+    clear_twr_result_queue();
+    // Restore the boot time-sync channel and role, not idle on a calibration channel.
+    reset_and_reinit_dw1000();
+    return s_uwb_radio_enabled;
 }
 
 static bool resident_prepare(bool hard)
 {
     if (hard) {
-        prepare_uwb_init_channel(resident.role==V2_MASTER ? UWB_STATUS_RANGING_MASTER : UWB_STATUS_RANGING_SLAVE,4);
+        prepare_uwb_init_channel(resident.role==V2_MASTER ? UWB_STATUS_RANGING_MASTER : UWB_STATUS_RANGING_SLAVE,resident.channel);
         uwb_dw1000_init();
     }
     if (!s_uwb_radio_enabled || !v2_addr(uuid_addr)) return false;
-    s_active_ranging_channel=4;
+    // CHAN_CTRL low byte: TX channel [3:0], RX channel [7:4].
+    if ((dwt_read32bitreg(CHAN_CTRL_ID)&0xffu)!=resident.channel*0x11u) return false;
+    s_active_ranging_channel=resident.channel;
     resident_clear(true);
     // No legacy ranging task or permanent heartbeat inhibit during standby.
     s_applied_uwb_status=UWB_STATUS_IDLE;
@@ -207,7 +212,7 @@ static void resident_command(const resident_cmd_t *cmd)
     if (resident.role && resident.epoch!=cmd->epoch) resident_exit();
     unsigned status=r.op;
     if (r.op==V2_QUERY) status=V2_CAPABLE;
-    else if (r.op==V2_EXIT) { if (resident.role) resident_exit(); }
+    else if (r.op==V2_EXIT) { if (resident.role && !resident_exit()) status=V2_RADIO_ERROR; }
     else if (fast.id || (!resident.role && (s_applied_uwb_status==UWB_STATUS_RANGING_MASTER ||
              s_applied_uwb_status==UWB_STATUS_RANGING_SLAVE))) status=V2_BUSY;
     else if (r.op==V2_RANGE) {
@@ -224,10 +229,11 @@ static void resident_command(const resident_cmd_t *cmd)
             }
         }
     } else {
-        bool hard=!resident.role || !s_uwb_radio_enabled;
+        const uint8_t channel=v2_role_channel(r.n);
+        bool hard=!resident.role || !s_uwb_radio_enabled || resident.channel!=channel;
         uwb_dw1000_stop_activity();
         clear_twr_result_queue();
-        resident.role=r.op; resident.scope=r.scope; resident.epoch=cmd->epoch;
+        resident.role=r.op; resident.channel=channel; resident.scope=r.scope; resident.epoch=cmd->epoch;
         const esp_timer_create_args_t args={.callback=resident_tick,.name="uwb_v2"};
         if ((!resident_timer && esp_timer_create(&args,&resident_timer)!=ESP_OK) ||
             !resident_prepare(hard) || esp_timer_start_periodic(resident_timer,1000)!=ESP_OK) {

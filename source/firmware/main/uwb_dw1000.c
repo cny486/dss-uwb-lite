@@ -2203,6 +2203,10 @@ void dw1000_irq_trrigger_event_handler(void* arg, esp_event_base_t event_base, i
    
     if (event_base != DW1000_EVENT_BASE) return;
     if (event_id == UWB_V2_COMMAND) { resident_command(event_data); return; }
+    // Reject legacy/fast ranging before an obsolete event can stop an active V2 role.
+    if (event_id == GO_RESP || event_id == DS_TWR_INITIATE_EVENT) return;
+    if (event_id == RESET_AND_REINIT_DW1000 && event_data &&
+        (uint16_t)(*(const uint64_t *)event_data >> 16) > 3) return;
     if (resident.role && event_id != RESET_AND_REINIT_DW1000 && event_id != UWB_DEINIT_EVENT) {
         resident_event(event_id);
         return;

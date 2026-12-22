@@ -683,18 +683,13 @@ bool system_state_dispatch_command(const dss_ctr_t *c) {
     if (c->cmd == CMD_TCP) { s_state.network = c->para ? NET_TCP_CONNECTING : NET_OFF; commit_locked(); xSemaphoreGive(s_snapshot_lock); if (c->para) restart_tcp_connection(); else close_tcp_connection(); return true; }
     if (c->cmd == CMD_UWB) {
         uint16_t command_code = (uint16_t)((c->para >> 16) & 0xFFFFu);
-        if (command_code >= 7 && !uwb_fast_valid(c->para)) {
+        // Ranging is V2 only. Do not enter SWITCHING or inhibit heartbeat on legacy requests.
+        if (command_code > 3) {
             xSemaphoreGive(s_snapshot_lock);
-            if (command_code == 7 && (c->para >> 40) && !(uint16_t)c->para && !(uint8_t)(c->para >> 32))
-                uwb_control(c->para);
+            if (command_code == 6) uwb_control(c->para);
             return true;
         }
-        if (command_code == 4 || command_code == 5 || uwb_fast_valid(c->para)) {
-            s_uwb_ranging_requested = true;
-            set_heartbeat_inhibit_locked(HEARTBEAT_INHIBIT_UWB_RANGING, true);
-        } else {
-            s_uwb_ranging_requested = false;
-        }
+        s_uwb_ranging_requested = false;
         s_state.uwb = UWB_SM_SWITCHING; commit_locked(); xSemaphoreGive(s_snapshot_lock); uwb_control(c->para); return true;
     }
     if (c->cmd == CMD_OTA) {

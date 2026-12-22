@@ -19,11 +19,18 @@ static inline void v2_put(uint8_t *p,uint32_t x,unsigned n){
 }
 static inline bool v2_addr(unsigned a){return a>0 && a<65535;}
 static inline bool v2_count(unsigned n){return n==1||n==3||n==5||n==7;}
+// Byte 11 is the channel only for role commands. Old controllers sent zero.
+static inline uint8_t v2_role_channel(unsigned n){
+    if(!n)return 4;
+    return (n<=5||n==7)?(uint8_t)n:0;
+}
 static inline bool v2_distance(double m){return m>0 && m<=FLT_MAX;}
 static inline bool v2_valid(v2_request r){
     if(!r.id||r.id>0xffffff||r.op<V2_QUERY||r.op>V2_EXIT)return false;
     if(r.op==V2_RANGE)return !r.scope&&v2_addr(r.peer)&&v2_count(r.n)&&r.f>=3&&r.f<=5&&r.t>=5&&r.t<=50;
-    return !r.peer&&!r.n&&!r.f&&!r.t && ((r.op==V2_MASTER||r.op==V2_SLAVE)==(r.scope!=0));
+    if(r.peer||r.f||r.t)return false;
+    if(r.op==V2_MASTER||r.op==V2_SLAVE)return r.scope&&v2_role_channel(r.n);
+    return !r.scope&&!r.n;
 }
 static inline bool v2_encode(uint8_t *p,v2_request r){
     if(!v2_valid(r))return false;
