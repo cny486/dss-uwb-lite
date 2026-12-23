@@ -9,6 +9,7 @@ struct CalibrationPair {
   QJsonArray samples;
   double measured=0;
   bool failed=false, applied=false;
+  int plannedRounds=0;
   bool valid() const { return mm>=0 && mm<=1000000 && (manual || mm>0); }
 };
 struct CalibrationBatch {
@@ -184,6 +185,7 @@ void AppWindow::installDistanceRows(QWidget* page) {
         auto& r=batch->rows[index];
         r.state=tr("采集中");
         r.samples={};
+        r.plannedRounds=rounds;
         r.measured=0;
         renderRow(index);
         table->scrollToItem(table->item(index,0));
@@ -306,7 +308,7 @@ void AppWindow::installDistanceRows(QWidget* page) {
     for(const auto& r:batch->rows) {
       if(r.applied) continue;
       if(!r.measured) {if(r.failed) ++incomplete;continue;}
-      pairs.append(QJsonObject{{"a",r.a.right(6)},{"b",r.b.right(6)},{"distance",r.mm/1000.0},{"samples",r.samples}});
+      pairs.append(QJsonObject{{"a",r.a.right(6)},{"b",r.b.right(6)},{"distance",r.mm/1000.0},{"samples",r.samples},{"rounds",r.plannedRounds}});
     }
     const auto groups=batch->groups();
     QSet<double> seen;

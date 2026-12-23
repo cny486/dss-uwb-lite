@@ -15,6 +15,24 @@ int main(int argc,char** argv){
         for(auto ch:QStringLiteral("强制隧道左右交点自由基站")) CHECK(e.fontMetrics().inFont(ch));
         CHECK(validate(e.draft,sites).isEmpty() && isFree(e.draft,"200007"));
         auto* table=e.findChild<QTableWidget*>("stations");CHECK(table && !table->cellWidget(6,1)->isEnabled());
+        auto* section=e.findChild<QComboBox*>("segmentSelector");
+        auto* view=e.findChild<QComboBox*>("stationView");
+        auto* widths=e.findChild<QStackedWidget*>("segmentWidths");
+        CHECK(section && view && widths && section->count()==1+bend && table->isRowHidden(6));
+        view->setCurrentIndex(3);CHECK(!table->isRowHidden(6) && table->isRowHidden(0));
+        view->setCurrentIndex(0);
+        if(bend){
+            CHECK(table->isRowHidden(4));section->setCurrentIndex(1);
+            CHECK(widths->currentIndex()==1 && !table->isRowHidden(4) && table->isRowHidden(0));
+            auto* width=static_cast<QDoubleSpinBox*>(widths->currentWidget());
+            width->setValue(1.5);CHECK(e.draft.turns.first().nextWidth==1.5 && e.draft.width==6);
+            width->setValue(0);CHECK(e.draft.turns.first().nextWidth==0);
+            view->setCurrentIndex(1);CHECK(!table->isRowHidden(5) && table->isRowHidden(4));
+            view->setCurrentIndex(2);CHECK(table->isRowHidden(5) && !table->isRowHidden(4));
+            view->setCurrentIndex(3);auto* role=static_cast<QComboBox*>(table->cellWidget(6,2));
+            role->setCurrentIndex(1);CHECK(e.draft.segments["200007"]==2);
+            role->setCurrentIndex(3);CHECK(isFree(e.draft,"200007"));view->setCurrentIndex(0);
+        }
         CHECK(table->columnWidth(2)>table->fontMetrics().horizontalAdvance(QStringLiteral("自由基站"))+30);
         QTemporaryDir dir;CHECK(dir.isValid());auto path=dir.filePath("test.ini");
         QSettings(path,QSettings::IniFormat).setValue(storageKey,encode(e.draft));
@@ -30,5 +48,7 @@ int main(int argc,char** argv){
             static_cast<QComboBox*>(table->cellWidget(0,2))->setCurrentIndex(3);
             CHECK(isFree(e.draft,"200001") && !seg->isEnabled());
         }
+        e.findChild<QPushButton*>("addSegment")->click();
+        CHECK(section->currentIndex()==bend+1 && widths->currentIndex()==bend+1 && !validate(e.draft,sites).isEmpty());
     }
 }

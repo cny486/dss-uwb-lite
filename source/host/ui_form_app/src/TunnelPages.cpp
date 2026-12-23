@@ -250,6 +250,10 @@ void AppWindow::initializeTunnelPages()
   auto* actions = new QVBoxLayout;
   actions->addWidget(optimize);
   actions->addWidget(remeasure);
+  auto* joint=new QCheckBox(tr("自由模式：测后联合优化"),devices);
+  joint->setObjectName("freeJointFit");
+  joint->setToolTip(tr("默认逐站定位。勾选后，全部重新推进会固定初始站，联合调整本批推进站，减小测距残差。仅自由模式生效。"));
+  actions->addWidget(joint);
   footer->addLayout(actions);
   deviceLayout->addLayout(footer);
   connect(optimize,&QPushButton::clicked,this,[this]{ optimizeTunnelNetwork(); });

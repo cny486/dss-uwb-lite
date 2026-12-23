@@ -9,6 +9,7 @@ namespace tunnel_forced {
 class Preview final : public QWidget {
 public:
     Config model;
+    int activeSegment=1;
     QString error;
     Preview() { setMinimumSize(320,280); setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Expanding); }
     void paintEvent(QPaintEvent*) override {
@@ -18,8 +19,11 @@ public:
         auto fontAt=[&](int px,bool bold=false){auto f=font();f.setPixelSize(px);f.setBold(bold);p.setFont(f);};
         fontAt(18,true); p.setPen(ink); p.drawText(18,31,tr("隧道预览"));
         fontAt(13); p.setPen(muted);
+        double currentWidth=model.width;
+        for(int i=0;i<model.turns.size() && i<activeSegment-1;++i)
+            if(model.turns[i].nextWidth>0)currentWidth=model.turns[i].nextWidth;
         p.drawText(QRect(10,10,width()-28,30),Qt::AlignRight|Qt::AlignVCenter,
-                   tr("%1 段   /   宽 %2 m").arg(model.turns.size()+1).arg(model.width));
+                   tr("第 %1 / %2 段   ·   宽 %3 m").arg(activeSegment).arg(model.turns.size()+1).arg(currentWidth));
         if(!error.isEmpty()) {p.drawText(rect().adjusted(24,50,-24,-36),Qt::AlignCenter|Qt::TextWordWrap,error);return;}
         const QRectF area(0,55,width(),height()-140);
         p.setPen(QColor("#dce8f1"));
@@ -77,8 +81,12 @@ public:
         for(auto& v:poly)v=map(v);
         p.setBrush(QColor("#dcebf6"));p.setPen(Qt::NoPen);p.drawPolygon(poly);
         for(int b=0;b<2;++b){
-            p.setPen(QPen(b?teal:blue,3));
-            for(int i=1;i<edge[b].size();++i)p.drawLine(map(edge[b][i-1]),map(edge[b][i]));
+            for(int i=1;i<edge[b].size();++i){
+                QColor stroke=b?teal:blue;
+                if(i!=activeSegment)stroke.setAlpha(110);
+                p.setPen(QPen(stroke,i==activeSegment?4:2));
+                p.drawLine(map(edge[b][i-1]),map(edge[b][i]));
+            }
         }
         auto center=[&](int i){return map((edge[0][i]+edge[1][i])/2);};
         for(int i=0;i<arrows.size();++i){

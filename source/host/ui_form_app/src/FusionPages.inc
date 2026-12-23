@@ -15,7 +15,7 @@ namespace {
 constexpr auto calibrationRoundsKey = "positioning/calibrationRounds";
 int configuredCalibrationRounds() {
   const int n = QSettings("dss","uwb_station_fusion").value(calibrationRoundsKey,distance_profile::defaultRounds).toInt();
-  return n>=distance_profile::minRounds && n<=distance_profile::maxRounds ? n : distance_profile::defaultRounds;
+  return n>=distance_profile::minRounds && n<=distance_profile::legacyMaxRounds ? std::min(n,distance_profile::maxRounds) : distance_profile::defaultRounds;
 }
 }
 
@@ -98,7 +98,7 @@ void AppWindow::installFusionPages() {
   auto* residual=number(tr("最大测距残差"),"Fusion/residual",0.01,20,0.5);
   auto* rounds = new QSpinBox;
   rounds->setObjectName("advancingRounds");
-  rounds->setRange(tunnel_rounds::defaultCount, tunnel_rounds::maximumCount);
+  rounds->setRange(tunnel_rounds::minimumCount, tunnel_rounds::maximumCount);
   auto updateRequired = [rounds](int count) {
     rounds->setSuffix(tr(" 轮（至少 %1 轮合格）").arg(tunnel_rounds::required(count)));
   };
@@ -109,7 +109,11 @@ void AppWindow::installFusionPages() {
   auto* calibrationRounds = new QSpinBox;
   calibrationRounds->setObjectName("calibrationRounds");
   calibrationRounds->setRange(distance_profile::minRounds,distance_profile::maxRounds);
-  calibrationRounds->setSuffix(tr(" 轮 / 组"));
+  auto updateCalibrationRequired=[calibrationRounds](int n){
+    calibrationRounds->setSuffix(tr(" 轮 / 组（至少 %1 轮有效）").arg(distance_profile::requiredRounds(n)));
+  };
+  connect(calibrationRounds,&QSpinBox::valueChanged,calibrationRounds,updateCalibrationRequired);
+  updateCalibrationRequired(calibrationRounds->value());
   f->addRow(tr("基站标定轮数（全局）"),calibrationRounds);
   f->addRow(new QLabel(tr("当前工作区")));
   auto* repeat=number(tr("合格轮次坐标最大偏差"),"Fusion/repeat",0.01,20,0.75);

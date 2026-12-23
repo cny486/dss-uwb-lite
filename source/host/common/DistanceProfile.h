@@ -7,13 +7,21 @@
 #include <vector>
 
 namespace distance_profile {
-constexpr int minRounds = 3, defaultRounds = 5, maxRounds = 30;
+constexpr int minRounds = 1, defaultRounds = 5, maxRounds = 10;
+constexpr int legacyMaxRounds = 30;
+inline int requiredRounds(int planned) { return std::min(planned,3); }
+inline bool validBatch(double planned, std::size_t received) {
+    return planned >= minRounds && planned <= maxRounds && planned == int(planned) &&
+        received >= std::size_t(requiredRounds(int(planned))) && received <= std::size_t(planned);
+}
 
 inline double trimmedMean(std::vector<double> samples) {
-    if (samples.size() < minRounds || samples.size() > maxRounds)
+    if (samples.empty() || samples.size() > legacyMaxRounds)
         throw std::invalid_argument("invalid sample count");
     for (double d : samples)
         if (!(d > 0 && d <= 1000)) throw std::invalid_argument("invalid raw distance");
+    if (samples.size() <= 2)
+        return std::accumulate(samples.begin(),samples.end(),0.0)/samples.size();
     std::sort(samples.begin(), samples.end());
     return std::accumulate(samples.begin()+1, samples.end()-1, 0.0) / (samples.size()-2);
 }

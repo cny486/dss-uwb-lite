@@ -13,7 +13,7 @@ QSet<int> surveyRounds(const QJsonObject& survey)
   if (!survey.contains("accepted_round_ids") && !survey.contains("rounds"))
     return {1,2,3};
   const int count = survey["rounds"].toInt();
-  if (count < tunnel_rounds::defaultCount || count > tunnel_rounds::maximumCount) return {};
+  if (count < tunnel_rounds::minimumCount || count > tunnel_rounds::maximumCount) return {};
   QSet<int> accepted;
   for (const auto& value : survey["accepted_round_ids"].toArray()) {
     const int round = value.toInt();
@@ -212,13 +212,18 @@ void AppWindow::optimizeTunnelNetwork(bool remeasure)
   field.epoch=projectEpoch_;
   field.section=tunnelSection({},true);
   field.route=tunnel_route::loadConfig(workSettings());
+  const bool freeMode=!field.route.lineEnabled && !field.route.widthEnabled;
+  const auto* joint=findChild<QCheckBox*>("freeJointFit");
+  field.sequentialOnly=remeasure && freeMode && !(joint && joint->isChecked());
+  const bool sequential=field.sequentialOnly;
+  if (freeMode) field.section={};
   QStringList members;
   for (auto it=tunnelDevices_.cbegin();it!=tunnelDevices_.cend();++it)
     if (it->role==TunnelRole::AdvancingAnchor) members.append(it.key());
   for (const auto& id:std::as_const(projectMembers_))
     if (!tunnelDevices_.contains(id) && tunnelRoleFromUuid(id)==TunnelRole::AdvancingAnchor)
       members.append(id);
-  const auto missingTurns=tunnel_route::settings::missingStations(field.route,members);
+  const auto missingTurns=freeMode ? QStringList{} : tunnel_route::settings::missingStations(field.route,members);
   field.freeCoordinates=true;
   const auto routeBytes=QSettings(workSettings(),QSettings::IniFormat).value(tunnel_route::settings::configKey).toByteArray();
   tunnel_route::Sides savedSides;
@@ -234,6 +239,7 @@ void AppWindow::optimizeTunnelNetwork(bool remeasure)
     field.limit=limit;
     field.nodes=nodes;
     start["fresh_start"]=true;
+    start["joint_optimization"]=!sequential;
     start["previously_confirmed"]=int(std::count_if(nodes.cbegin(),nodes.cend(),
         [](const auto& n){return !n.initial && n.confirmed;}));
     start["route_turns"]=field.route.turns.size();
@@ -274,7 +280,7 @@ void AppWindow::optimizeTunnelNetwork(bool remeasure)
     field.onStations={}; // Only the UI thread publishes provisional coordinates.
     for (auto it=nodes.cbegin();it!=nodes.cend();++it) {
       if (it->initial || field.skipped.contains(it.key())) continue;
-      networkStatus_[it.key()].stage=tr("联合解算中");
+      networkStatus_[it.key()].stage=sequential?tr("逐站解算中"):tr("联合解算中");
     }
     refreshTunnelDevices();
   }
@@ -282,11 +288,11 @@ void AppWindow::optimizeTunnelNetwork(bool remeasure)
   dialog.setObjectName("networkPreview");
   dialog.setWindowTitle(title);
   auto* layout=new QVBoxLayout(&dialog);
-  auto* status=new QLabel(remeasure ? tr("正在筛选本次实测距离并联合优化…") : tr("正在读取工程测距并联合优化…"));
+  auto* status=new QLabel(sequential ? tr("正在逐站计算本批坐标…") : remeasure ? tr("正在筛选本次实测距离并联合优化…") : tr("正在读取工程测距并联合优化…"));
   status->setWordWrap(true);
   layout->addWidget(status);
   auto* table=makeTable(&dialog,{tr("推进基站"),remeasure ? tr("原坐标 / 新站初算 (m)") : tr("原工程坐标 (m)"),
-      tr("优化坐标 (m)"),tr("位移 (m)"),remeasure ? tr("本批初算 → 优化 RMSE (m)") : tr("RMSE 前 → 后 (m)"),tr("结果")});
+      sequential?tr("逐站坐标 (m)"):tr("优化坐标 (m)"),tr("位移 (m)"),sequential?tr("所选轮测距 RMSE (m)"):remeasure ? tr("本批初算 → 优化 RMSE (m)") : tr("RMSE 前 → 后 (m)"),tr("结果")});
   layout->addWidget(table);
   auto* buttons=new QDialogButtonBox(QDialogButtonBox::Cancel);
   buttons->button(QDialogButtonBox::Cancel)->setText(tr("取消"));
@@ -331,7 +337,7 @@ void AppWindow::optimizeTunnelNetwork(bool remeasure)
       }
       const QStringList cells{it.key(),firstFix && !hasSeed ? tr("待定位") : xy(original),r.accepted?xy(r.position):QStringLiteral("—"),
         r.accepted ? QString::number(shift,'f',3) : QStringLiteral("—"),
-        r.accepted?QString("%1 → %2").arg(r.before,0,'f',3).arg(r.after,0,'f',3):QStringLiteral("—"),reason};
+        r.accepted?(sequential?QString::number(s["selected_rmse_m"].toDouble(),'f',3):QString("%1 → %2").arg(r.before,0,'f',3).arg(r.after,0,'f',3)):QStringLiteral("—"),reason};
       const int row=table->rowCount();table->insertRow(row);
       for(int col=0;col<cells.size();++col)table->setItem(row,col,new QTableWidgetItem(cells[col]));
       QJsonObject record{{"target",it.key()},{"measurement_id",remeasure ? batch : s["measurement_id"].toString()},{"source_section",s["section"]},
@@ -347,7 +353,9 @@ void AppWindow::optimizeTunnelNetwork(bool remeasure)
         QString tip=state.detail();
         if (hasSeed) {
           tip+=tr("\n本批初算坐标 %1 m").arg(xy(seed));
-          if (r.accepted) tip+=tr("，优化后相对初算点移动 %1 m").arg(local["shift_m"].toDouble(),0,'f',3);
+          if (r.accepted && !sequential) tip+=tr("，优化后相对初算点移动 %1 m").arg(local["shift_m"].toDouble(),0,'f',3);
+          record["joint_optimization"]=!sequential;
+          record["selected_rmse_m"]=s["selected_rmse_m"];
         }
         if (r.accepted && r.ambiguous) {
           const double gap=QLineF(r.position,r.alternative).length();
@@ -427,6 +435,7 @@ void AppWindow::optimizeTunnelNetwork(bool remeasure)
     }
     table->horizontalHeader()->setStretchLastSection(true);
     QString summary=field.route.modeName()+" · "+tr("共 %1 个推进站，可应用 %2 个。").arg(table->rowCount()).arg(acceptedCount);
+    summary+=sequential?tr("逐站定位，未做整网优化。RMSE 为所选轮测距残差。") : tr("固定初始站，联合调整推进站。RMSE 是测距残差，不是坐标误差。");
     if (newCount>0) summary+=tr("应用后自动确认 %1 个新站。").arg(newCount);
     if (remeasure && acceptedCount>newCount)
       summary+=tr("\n本批独立计算，应用后将更新 %1 台已确认站。位移按原工程坐标计算，新站按本批初算点计算。")
@@ -461,7 +470,7 @@ void AppWindow::optimizeTunnelNetwork(bool remeasure)
     tunnelStatus_->setText(title+tr(" · ")+status->text());
     apply->setEnabled(acceptedCount>0);
     // Replacing confirmed positions or reviewing a possible reflection requires a click.
-    if (remeasure && !field.route.previewPending && missingTurns.isEmpty() && !field.routeChanged && preview.autoApply(nodes)) dialog.accept();
+    if (remeasure && !freeMode && !field.route.previewPending && missingTurns.isEmpty() && !field.routeChanged && preview.autoApply(nodes)) dialog.accept();
   });
   if (remeasure) {
     watcher.setFuture(QtConcurrent::run([field]{

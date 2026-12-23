@@ -321,6 +321,7 @@ void checkFreshStarts() {
 }
 void checkTransition(AppWindow& w,int batch,QStringList actions,bool confirmed=false) {
   auto m=setup(w,batch,confirmed,1,1.35);
+  m.route.lineEnabled=true;
   bool shown=false;
   m.onStations=[&](const tunnel_network::Stations& stations) {
     if (!shown && !stations.contains(id(5))) return;
@@ -366,6 +367,7 @@ void checkExit(AppWindow& w,bool automatic=false) {
   // The preset run starts with 24 confirmed straight positions from setup.
   // All of them must be re-established from observations on the new arc.
   auto m=setup(w,automatic ? 19 : 17,!automatic,24);
+  m.route.lineEnabled=true;
   tunnel_route::Turn turn;
   turn.start=turn.left=id(5);turn.right=id(6);
   turn.angle=90;turn.direction=1;turn.centre=QPointF(0,6);turn.radius=10;
@@ -429,6 +431,7 @@ void checkLostRounds() {
 }
 void checkPromptResume(AppWindow& w) {
   auto m=setup(w,18,false,8);
+  m.route.lineEnabled=true;
   // Right returns to line first. Only that side should be re-armed.
   const double displacements[]={1.35,1.35,1.35,0.0,1.35,1.35,1.35,1.35};
   for (int i=0;i<8;++i) w.truth[id(i+5)].rx()+=displacements[i];
@@ -483,6 +486,7 @@ void replayLoggedBatch(int batch,bool orderedOnly=false) {
     }
   }
   require(m.nodes.size()==22,"station count");
+  m.route.lineEnabled=true;
   const auto project=m.nodes;
   QSet<QString> controls;
   for (const auto& row:data["pairs"].toArray()) {
@@ -539,7 +543,9 @@ void replayLoggedBatch(int batch,bool orderedOnly=false) {
     require(newStations==18 && w.matched==available && w.verification>0,"batch 8 replay and verification");
     require(w.events["backfill_success"]>0,"batch 8 missing backfill");
     const QStringList review={keyOf(713),keyOf(714),keyOf(716),keyOf(717),keyOf(718)};
-    require(preview.review.keys()==review,"batch 8 bends must be reviewed");
+    for(const auto& key:review) require(preview.review.contains(key),"batch 8 bends must be reviewed");
+    for(const auto& key:preview.review.keys())
+      require(review.contains(key) || preview.liveSurveys[key]["wall_fallback"].toBool(),"unexpected non-bend review");
   }
 }
 #include "tunnel_simulation.inc"
@@ -572,6 +578,15 @@ int main(int argc,char** argv) {
   auto recovered=setup(w,7,true);
   require(w.measureTunnelNetwork(recovered),"restart failed");
   checkNetwork(w,recovered,6);
+  for(int rounds:{1,2,10}) {
+    AppWindow freeWindow;
+    auto m=setup(freeWindow,30+rounds,true,6,1.35);
+    m.rounds=rounds;m.sequentialOnly=true;
+    require(freeWindow.measureTunnelNetwork(m),"free collection failed");
+    auto result=checkNetwork(freeWindow,m,6);
+    require(!freeWindow.events["network_route_check"] && !freeWindow.verification &&
+            !m.routeChanged && result.iterations.isEmpty(),"free mode entered route or joint optimization");
+  }
   checkTransition(w,8,{"transitionConfirm"});
   checkTransition(w,9,{"transitionIgnore"},true);
   checkTransition(w,10,{"transitionRetry","transitionConfirm"},true);

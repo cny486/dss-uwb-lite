@@ -55,9 +55,11 @@ NetworkPreview solveLive(Measurement field,const Config& config,const Sides& sid
         if (o["used"].toBool())
             ranges.append({o["target"].toString(),o["station"].toString(),o["distance_m"].toDouble()});
     }
-    refine(out,stations,ranges,field.limit,field.section,config,sides);
+    if (config.widthEnabled || config.lineEnabled)
+        refine(out,stations,ranges,field.limit,field.section,config,sides);
     for (auto it=out.liveSurveys.begin();it!=out.liveSurveys.end();++it) {
         it.value()["fresh_start"]=true;
+        it.value()["joint_optimization"]=!field.sequentialOnly;
         if (!it->value("first_fix").toBool() || it->value("shift_m").toDouble()<=field.repeatLimit ||
             out.review.contains(it.key())) continue;
         review(out,it.key(),QObject::tr("初算点偏移较大"));

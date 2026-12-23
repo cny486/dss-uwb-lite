@@ -21,6 +21,10 @@ void SplitBackendServer::apply_distance_profile(SOCKET socket, const std::string
       if (!pairs.insert(a+b+":"+std::to_string(mm)).second) throw std::invalid_argument("duplicate pair");
       std::vector<double> samples;
       for (const auto& value : row["samples"].as_array()) samples.push_back(value.as_number());
+      // Older clients did not report the plan and required 3–30 valid samples.
+      if (row.contains("rounds") ? !distance_profile::validBatch(row["rounds"].as_number(),samples.size())
+                                 : samples.size()<3 || samples.size()>distance_profile::legacyMaxRounds)
+        throw std::invalid_argument("invalid calibration round count");
       groups[mm].push_back(distance_profile::trimmedMean(samples));
     }
     if (groups.empty()) throw std::invalid_argument("empty calibration");

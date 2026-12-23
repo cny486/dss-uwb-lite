@@ -357,6 +357,7 @@ bool AppWindow::measureTunnelNetwork(NetworkMeasurement& field)
     return samples;
   };
   const auto inspectRoute=[&](const QString& key) {
+    if (!field.route.widthEnabled && !field.route.lineEnabled) return true;
     auto refs=usableStations();
     if (!refs.contains(key)) return true;
     auto samples=samplesFor(key,refs);

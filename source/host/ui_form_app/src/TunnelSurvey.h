@@ -91,6 +91,7 @@ struct Measurement {
   qint64 fixedMs = 0;
   int rounds = 0;
   bool freeCoordinates = true;
+  bool sequentialOnly = false;
   qint64 started = 0;
   QMap<QString,QString> skipped;
   QVector<Pair> pairs;

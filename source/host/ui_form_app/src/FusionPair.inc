@@ -27,6 +27,7 @@ bool AppWindow::measureFusionPair(const QString& keyA, const QString& keyB, int 
     const QString a=keyA, b=keyB;
     const auto epoch=projectEpoch_;
     auto fail = [&](const QString& why) { message=why; return false; };
+    if (rounds<distance_profile::minRounds || rounds>distance_profile::maxRounds) return fail(tr("配对标定轮数须为 1–10。"));
     if (a.isEmpty() || b.isEmpty() || a==b) return fail(tr("请选择两台不同的初始基站。"));
     if (cloud_gateway_mode_) return fail(tr("配对标定需要直连后端的原始测距数据。"));
     if (fusionSampling_ || tunnelMeasuring_ || uwbAutoSessionActive_ || uwbWaitLoop_ || singleUwbMeasureWait_.active)
@@ -108,7 +109,7 @@ bool AppWindow::measureFusionPair(const QString& keyA, const QString& keyB, int 
         if (!isAcceptableUwbDistance(sample)) continue;
         samples.append(sample);
     }
-    if (samples.size()<distance_profile::minRounds) return fail(tr("仅收到 %1 组有效原始距离，至少需要 3 组。").arg(samples.size()));
+    if (!distance_profile::validBatch(rounds,samples.size())) return fail(tr("仅收到 %1 轮有效原始距离，至少需要 %2 轮。").arg(samples.size()).arg(distance_profile::requiredRounds(rounds)));
     message=tr("%1 ↔ %2 · 有效 %3/%4 轮").arg(a,b).arg(samples.size()).arg(rounds);
     return true;
 }

@@ -231,6 +231,7 @@ bool Measurement::initializeStation(
   survey["used_wall"]=!axis.isNull();
   survey["original_x"]=seed.x();
   survey["original_y"]=seed.y();
+  survey["selected_rmse_m"]=best.rmse;
   decision["accepted"]=true;
   decision["selected_round"]=best.number;
   decision["seed_x_m"]=seed.x();
@@ -274,6 +275,7 @@ NetworkPreview Measurement::solve(const QMap<QString,QJsonObject>& recovered) co
 
   fillMissing(stations,preview);
   auto fitted=fitNetwork(stations,preview);
+  if (sequentialOnly) return fitted;
   // A nearly collinear set of provisional references can become usable after
   // fitting. Retry once with the same observations and identical acceptance gates.
   if (stations.size()+skipped.size()<nodes.size() && !fitted.participants.isEmpty()) {
@@ -452,10 +454,20 @@ NetworkPreview Measurement::fitNetwork(Stations stations, NetworkPreview preview
       ++preview.usedCounts[key];
     }
   }
-  preview.results=optimize(stations,ranges,limit,&preview.iterations,true);
+  if (sequentialOnly) {
+    // Only seeds admitted by initializeStation can be used as later references.
+    for (auto it=preview.firstReferences.cbegin();it!=preview.firstReferences.cend();++it) {
+      const auto key=it.key();
+      if (!stations.contains(key) || !preview.usedCounts.value(key)) continue;
+      auto& result=preview.results[key];
+      result.position=stations.value(key).original;
+      result.after=std::sqrt(squared.value(key)/preview.usedCounts.value(key));
+      result.accepted=true;
+    }
+  } else preview.results=optimize(stations,ranges,limit,&preview.iterations,true);
   // A wall can refer to a different component that failed independently.
   // Refit once without new projections if any defining control is unreliable.
-  if (!freeCoordinates && section.mode!="bend" && section.walls[0].valid && section.walls[1].valid) {
+    if (!freeCoordinates && section.mode!="bend" && section.walls[0].valid && section.walls[1].valid) {
     for (auto it=preview.firstReferences.cbegin();it!=preview.firstReferences.cend();++it) {
       if (!preview.results.value(it.key()).accepted) continue;
       for (const auto& value:preview.surveys.value(it.key())["wall_refs"].toArray()) {

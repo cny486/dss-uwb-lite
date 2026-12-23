@@ -1,5 +1,7 @@
 # TUN-001 · 推进基站定位约束
 
+TUN-005：TunnelRemeasure.inc 仅在辅助约束开启时检查转弯。TunnelNetworkDialog.inc 实测自由模式按 freeJointFit 选择，默认 TunnelSurvey.cpp 直接使用逐站合格初算点；联合模式和历史重算仍可优化。TunnelEditor.h 以段选择器组织站与入口。推进和配对标定全局可选 1–10 轮。
+
 TUN-004：转角 nextWidth 为下一段有效宽度，零或缺失沿用上一段。预览与求解共用 cornerOffset，采用有向角，左负右正。
 
 TUN-003：TunnelEditor.h 和 TunnelPreview.h 共用草稿，按段示意绘制，段内非实测。TunnelForced.h 新增 segments，旧工程缺省时按原站号解析。TunnelPages.cpp 对明确标记为自由的推进站绕过几何求解并在确认时复核角色与配置。

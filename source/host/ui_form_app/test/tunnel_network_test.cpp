@@ -1,4 +1,6 @@
 #include "TunnelSurvey.h"
+#include "TunnelRounds.h"
+#include "../../common/DistanceProfile.h"
 #include "TunnelRouteFit.h"
 #include <QFile>
 #include <QJsonDocument>
@@ -133,8 +135,12 @@ void replay(int n)
     const auto preview=m.solve();
     const auto again=m.solve();
     const auto scheduled=legacyPlan(m);
-    const auto run=n==7 ? scheduled.solve() : tunnel_route::solveLive(scheduled,{},{});
     tunnel_route::Config routes;
+    const auto freeRun=tunnel_route::solveLive(scheduled,{},{});
+    for(const auto& v:freeRun.liveSurveys)
+        check(!v.contains("deviation_m") && !v["used_wall"].toBool(),"free run must not inspect walls");
+    routes.lineEnabled=true;
+    const auto run=n==7 ? scheduled.solve() : tunnel_route::solveLive(scheduled,routes,{});
     tunnel_route::Turn t;
     t.start="713";
     routes.turns.append(t);
@@ -520,6 +526,22 @@ void testWalls()
 }
 int main()
 {
+    for(int n=1;n<=10;++n) {
+        check(tunnel_rounds::required(n)==std::max(1,n-1),"advancing round threshold");
+        auto m=survey({1,2});
+        m.rounds=n;
+        for(auto& row:m.distances) {const double d=row.front();row.fill(d,n);}
+        check(m.solve().results.value("P").accepted,"advancing 1-10 valid rounds");
+        for(auto& row:m.distances) row.fill(0);
+        check(!m.solve().results.value("P").accepted,"empty observation set rejected");
+        check(distance_profile::validBatch(n,n) && !distance_profile::validBatch(n,n+1) &&
+              !distance_profile::validBatch(n,std::min(n,3)-1),"pair calibration round threshold");
+    }
+    check(!distance_profile::validBatch(0,0) && !distance_profile::validBatch(1.5,1) &&
+          !distance_profile::validBatch(11,3),"invalid new calibration plan");
+    check(distance_profile::trimmedMean({7})==7 && distance_profile::trimmedMean({2,4})==3 &&
+          distance_profile::trimmedMean({2,4,80})==4 &&
+          distance_profile::trimmedMean(std::vector<double>(30,3))==3,"short and legacy calibration estimates");
     replay(8);
     replay(7);
     testMeasurements();
