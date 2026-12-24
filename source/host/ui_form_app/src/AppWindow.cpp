@@ -5104,6 +5104,7 @@ AppWindow::AppWindow(QWidget* parent): QMainWindow(parent){
 
 #include "FusionPages.inc"
 #include "FusionScan.inc"
+#include "TunnelForced.h"
 #include "FusionProject.inc"
 #include "FusionMeasure.inc"
 #include "FusionPair.inc"
@@ -9116,9 +9117,10 @@ void AppWindow::runAutoUwbRanging(const QVector<UwbDeviceEntry>& devices,
   };
 
   QHash<int, double> tunnelRanges;
+  QHash<int,QJsonObject> originalRanges;
   QHash<int, qint64> tunnelRangeTimes;
   auto finalizeRunReport = [reportOut,
-                            &tunnelRanges,
+                            &tunnelRanges,&originalRanges,
                             &tunnelRangeTimes,
                             &devices,
                             sendGroupsInParallel,
@@ -9144,6 +9146,7 @@ void AppWindow::runAutoUwbRanging(const QVector<UwbDeviceEntry>& devices,
     finalizedReport.totalRoundCount = totalRoundCount;
     finalizedReport.successCount = *successMeasureCount;
     finalizedReport.rangesByGroup = tunnelRanges;
+    finalizedReport.originalByGroup=originalRanges;
     finalizedReport.rangeTimeByGroup = tunnelRangeTimes;
     finalizedReport.failedCount = *failedMeasureCount;
     finalizedReport.measureChannel = measureChannel;
@@ -9157,7 +9160,7 @@ void AppWindow::runAutoUwbRanging(const QVector<UwbDeviceEntry>& devices,
     *reportOut = finalizedReport;
   };
 
-    auto reportTaskSuccess = [this, &rangeFeedback, &tunnelRanges, &tunnelRangeTimes, appendSummary, markMainTaskCompleted, removeFailedPair, makeFailedPair, successMeasureCount, sendGroupsInParallel, describeParallelTask, describeTaskTiming, appendParallelChannelProgress](RoundTaskState& task,
+    auto reportTaskSuccess = [this, &rangeFeedback, &originalRanges,&tunnelRanges, &tunnelRangeTimes, appendSummary, markMainTaskCompleted, removeFailedPair, makeFailedPair, successMeasureCount, sendGroupsInParallel, describeParallelTask, describeTaskTiming, appendParallelChannelProgress](RoundTaskState& task,
                                                                                                                                const QString& label) {
     if (task.reported) return;
     removeFailedPair(makeFailedPair(task));
@@ -9167,6 +9170,7 @@ void AppWindow::runAutoUwbRanging(const QVector<UwbDeviceEntry>& devices,
         tracePosition("pair_result", {{"group", task.scheduleItem.group}, {"sender_ip", task.sender->ip},
             {"responder_ip", task.target->ip}, {"distance_m", task.distance}, {"result_ms", task.resultAtMs}});
       tunnelRanges.insert(task.scheduleItem.group, task.distance);
+      originalRanges.insert(task.scheduleItem.group,residentObservation_);
       tunnelRangeTimes.insert(task.scheduleItem.group, task.navigationReceivedMs);
     }
     if (rangeFeedback) {

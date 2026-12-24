@@ -409,6 +409,7 @@ private:
     size_t sample_count{0};
     size_t received_sample_count{0};
     double average_meters{0.0};
+    std::string range_model;
     double query_meters{-1.0}; // Negative for legacy profiles indexed by reference distance.
     double actual_meters{0.0};
     double offset_meters{0.0};

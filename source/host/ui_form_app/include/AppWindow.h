@@ -421,7 +421,7 @@ private:
   TunnelSection tunnelSection(const QString& exclude = {}, bool fixedOnly = false) const;
   void configureTunnelSection();
   void setTunnelSection(const QString& mode, double heading, const QStringList& left, const QStringList& right);
-  void confirmTunnelAnchor(const QString& key);
+  void confirmTunnelAnchor(const QString& key, bool* retryRequested = nullptr);
   void sendTunnelControlCommand(bool all);
   void refreshControlFilter();
   QLineEdit* controlSearch_ = nullptr;
@@ -442,7 +442,11 @@ private:
   bool saveTunnelDevices(const QByteArray& stagedRoute = {});
   struct NetworkMeasurement;
   bool measureTunnelNetwork(NetworkMeasurement& measurement);
-  void optimizeTunnelNetwork(bool remeasure = false);
+  QJsonObject residentObservation_;
+  bool setRangeModel(int channel,const QString& encoded);
+  void showJointNetwork();
+  bool runRangeFit(bool fresh,const QHash<QString,TunnelDevice>& before,const QByteArray& stagedRoute = {});
+  void optimizeTunnelNetwork(bool remeasure = false, bool jointRequest = false);
   QPointer<QDialog> remeasureDialog_;
   struct RemeasureMap {
     QMap<QString,QPointF> positions;
@@ -528,7 +532,7 @@ private:
 Q_SIGNALS:
   void workspaceChanged();
   void tunnelSectionChanged();
-  void constraintDraftChanged(bool widthOn, bool lineOn, double width, double tolerance, double snap);
+  void constraintDraftChanged(bool widthOn, bool lineOn, double width, double tolerance, double snap, const QJsonArray& widths);
   void remeasureMapActiveChanged(bool active);
 private:
   void installFusionPages();
@@ -601,6 +605,7 @@ private:
     int totalRoundCount = 0;
     int successCount = 0;
     QHash<int, double> rangesByGroup;
+    QHash<int,QJsonObject> originalByGroup;
     QHash<int, qint64> rangeTimeByGroup; // navigationNow() when the accepted result reached the UI.
     int failedCount = 0;
     quint8 measureChannel = 0;

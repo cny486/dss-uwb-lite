@@ -162,11 +162,17 @@ using tunnel_network::SurveyNode;
 
 #include "TunnelRemeasure.inc"
 
-void AppWindow::optimizeTunnelNetwork(bool remeasure)
+void AppWindow::optimizeTunnelNetwork(bool remeasure,bool jointRequest)
 {
-  if (tunnel_forced::load(workSettings()).enabled) {
-    QMessageBox::information(this,tr("强制隧道"),tr("整网重算不使用强制交点模型。请按站号逐站测量；要使用原整网功能，请先在定位图关闭强制隧道。"));
-    return;
+  const auto forced=tunnel_forced::load(workSettings());
+  if (forced.enabled) {
+    const auto issue=remeasure ? tunnel_forced::validate(forced,
+        forcedSites(tunnelDevices_,tunnelConflictingKeys_,tunnelDuplicateUuidKeys_))
+        : tr("强制隧道需要重新测距，请使用「全部重新推进」。");
+    if (!issue.isEmpty()) {
+      QMessageBox::information(this,tr("强制隧道"),issue);
+      return;
+    }
   }
   if (remeasure && remeasureDialog_) {
     if (remeasureDialog_->isMinimized()) remeasureDialog_->showNormal();
@@ -211,10 +217,12 @@ void AppWindow::optimizeTunnelNetwork(bool remeasure)
   NetworkMeasurement field;
   field.epoch=projectEpoch_;
   field.section=tunnelSection({},true);
-  field.route=tunnel_route::loadConfig(workSettings());
+  field.forced=forced;
+  if (!forced.enabled) field.route=tunnel_route::loadConfig(workSettings());
+  const auto mode=forced.enabled ? tr("强制隧道 · %1 段").arg(forced.turns.size()+1) : field.route.modeName();
   const bool freeMode=!field.route.lineEnabled && !field.route.widthEnabled;
   const auto* joint=findChild<QCheckBox*>("freeJointFit");
-  field.sequentialOnly=remeasure && freeMode && !(joint && joint->isChecked());
+  field.sequentialOnly=remeasure && (forced.enabled || (freeMode && !(joint && joint->isChecked())));
   const bool sequential=field.sequentialOnly;
   if (freeMode) field.section={};
   QStringList members;
@@ -233,7 +241,7 @@ void AppWindow::optimizeTunnelNetwork(bool remeasure)
         tunnelConflictingKeys_.contains(it.key()) || tunnelDuplicateUuidKeys_.contains(it.key())))
         ? int(tunnel_route::Unassigned) : savedSides.value(it.key());
   }
-  QJsonObject start{{"constraint_mode",field.route.modeName()},{"stations",nodes.size()},{"max_rmse_m",limit}};
+  QJsonObject start{{"constraint_mode",mode},{"stations",nodes.size()},{"max_rmse_m",limit}};
   if (remeasure) {
     networkStatus_.clear();
     field.limit=limit;
@@ -296,7 +304,7 @@ void AppWindow::optimizeTunnelNetwork(bool remeasure)
   layout->addWidget(table);
   auto* buttons=new QDialogButtonBox(QDialogButtonBox::Cancel);
   buttons->button(QDialogButtonBox::Cancel)->setText(tr("取消"));
-  auto* apply=buttons->addButton(tr("应用到工程"),QDialogButtonBox::AcceptRole);
+  auto* apply=buttons->addButton(jointRequest?tr("继续联合优化"):tr("应用到工程"),QDialogButtonBox::AcceptRole);
   apply->setObjectName("applyNetworkPreview");apply->setEnabled(false);
   layout->addWidget(buttons);
   connect(buttons,&QDialogButtonBox::accepted,&dialog,&QDialog::accept);
@@ -335,6 +343,11 @@ void AppWindow::optimizeTunnelNetwork(bool remeasure)
         const QString wall=side==0 ? tr("左侧") : side==1 ? tr("右侧") : tr("侧别待定");
         reason=part+" · "+wall+" · "+local["constraint_status"].toString()+" · "+reason;
       }
+      if (forced.enabled && r.accepted) {
+        const auto part=tunnel_forced::isFree(forced,it.key()) ? tr("自由基站")
+            : tr("第 %1 段 · %2").arg(s["segment"].toInt()).arg(s["route_side"].toInt()==0?tr("左侧"):tr("右侧"));
+        reason=part+" · "+reason;
+      }
       const QStringList cells{it.key(),firstFix && !hasSeed ? tr("待定位") : xy(original),r.accepted?xy(r.position):QStringLiteral("—"),
         r.accepted ? QString::number(shift,'f',3) : QStringLiteral("—"),
         r.accepted?(sequential?QString::number(s["selected_rmse_m"].toDouble(),'f',3):QString("%1 → %2").arg(r.before,0,'f',3).arg(r.after,0,'f',3)):QStringLiteral("—"),reason};
@@ -352,7 +365,7 @@ void AppWindow::optimizeTunnelNetwork(bool remeasure)
         record["review_reason"]=review;
         QString tip=state.detail();
         if (hasSeed) {
-          tip+=tr("\n本批初算坐标 %1 m").arg(xy(seed));
+          tip+=tr("\n本批初算坐标 %1 m").arg(xy(forced.enabled ? QPointF(s["raw_x_m"].toDouble(),s["raw_y_m"].toDouble()) : seed));
           if (r.accepted && !sequential) tip+=tr("，优化后相对初算点移动 %1 m").arg(local["shift_m"].toDouble(),0,'f',3);
           record["joint_optimization"]=!sequential;
           record["selected_rmse_m"]=s["selected_rmse_m"];
@@ -393,7 +406,7 @@ void AppWindow::optimizeTunnelNetwork(bool remeasure)
           if (local.contains(name)) record[name]=local.value(name);
         record["route_section"]=local["section"];
         QString details=table->item(row,5)->toolTip();
-        details+=tr("\n自由解 %1 m · 残差 %2 m\n约束候选 %3 m · 残差 %4 m")
+        if (!tunnel_forced::isFree(forced,it.key())) details+=tr("\n自由解 %1 m · 残差 %2 m\n约束候选 %3 m · 残差 %4 m")
             .arg(xy({local["free_x_m"].toDouble(),local["free_y_m"].toDouble()}))
             .arg(local["free_rmse_m"].toDouble(),0,'f',3)
             .arg(xy({local["candidate_x_m"].toDouble(),local["candidate_y_m"].toDouble()}))
@@ -434,13 +447,22 @@ void AppWindow::optimizeTunnelNetwork(bool remeasure)
       refreshTunnelDevices();
     }
     table->horizontalHeader()->setStretchLastSection(true);
-    QString summary=field.route.modeName()+" · "+tr("共 %1 个推进站，可应用 %2 个。").arg(table->rowCount()).arg(acceptedCount);
+    QString summary=mode+" · "+tr("共 %1 个推进站，可应用 %2 个。").arg(table->rowCount()).arg(acceptedCount);
     summary+=sequential?tr("逐站定位，未做整网优化。RMSE 为所选轮测距残差。") : tr("固定初始站，联合调整推进站。RMSE 是测距残差，不是坐标误差。");
     if (newCount>0) summary+=tr("应用后自动确认 %1 个新站。").arg(newCount);
     if (remeasure && acceptedCount>newCount)
       summary+=tr("\n本批独立计算，应用后将更新 %1 台已确认站。位移按原工程坐标计算，新站按本批初算点计算。")
           .arg(acceptedCount-newCount);
     if (remeasure && !skippedStations.isEmpty()) summary+=tr("跳过的站保留原状态。");
+    for (const auto& turn:forced.turns) {
+      if (!forced.enabled) break;
+      const auto missing=!preview.results.value(turn.first).accepted ? turn.first :
+          !turn.second.isEmpty() && !preview.results.value(turn.second).accepted ? turn.second : QString{};
+      if (!missing.isEmpty()) {
+        summary+=tr("\n交点 %1 未通过，依赖它的后续段已暂停。请检查交点后重新推进。").arg(missing);
+        break;
+      }
+    }
     if (!mirrorStation.isEmpty())
       summary+=tr("\n镜像风险最大的是 %1 站，两组候选相距 %2 m。无法确认方向时请取消，增加跨侧测距后重测。")
           .arg(mirrorStation.right(6)).arg(largestMirrorGap,0,'f',2);
@@ -470,10 +492,11 @@ void AppWindow::optimizeTunnelNetwork(bool remeasure)
     tunnelStatus_->setText(title+tr(" · ")+status->text());
     apply->setEnabled(acceptedCount>0);
     // Replacing confirmed positions or reviewing a possible reflection requires a click.
-    if (remeasure && !freeMode && !field.route.previewPending && missingTurns.isEmpty() && !field.routeChanged && preview.autoApply(nodes)) dialog.accept();
+    if (remeasure && !jointRequest && !freeMode && !field.route.previewPending && missingTurns.isEmpty() && !field.routeChanged && preview.autoApply(nodes)) dialog.accept();
   });
   if (remeasure) {
     watcher.setFuture(QtConcurrent::run([field]{
+      if (field.forced.enabled) return field.solve();
       return tunnel_route::solveLive(field,field.route,field.sides);
     }));
   } else {
@@ -510,7 +533,9 @@ void AppWindow::optimizeTunnelNetwork(bool remeasure)
     log("network_cancelled",{{"reason","preview_cancelled"}});
     return;
   }
-  if (projectEpoch_!=field.epoch || tunnel_forced::load(workSettings()).enabled ||
+  const auto currentForced=tunnel_forced::load(workSettings());
+  if (projectEpoch_!=field.epoch || currentForced.corrupt ||
+      tunnel_forced::encode(currentForced)!=tunnel_forced::encode(forced) ||
       QSettings(workSettings(),QSettings::IniFormat).value(tunnel_route::settings::configKey).toByteArray()!=routeBytes) {
     tunnelStatus_->setText(tr("工程或拐点设置已变更，请重新计算。"));
     log("network_cancelled",{{"reason","route_changed"}});
@@ -553,6 +578,7 @@ void AppWindow::optimizeTunnelNetwork(bool remeasure)
       d.remeasured={batch,it->position};
       d.liveSurvey=preview.liveSurveys.value(it.key());
       d.liveSurvey["first_fix"]=!prior.confirmed;
+      d.liveSurvey["free_batch"]=freeMode && !forced.enabled;
       // The manual comparison layer never participates in live or history fits.
       if (prior.hasManualPosition()) {
         d.liveSurvey["manual_x"]=prior.firstPosition().x();
@@ -566,7 +592,11 @@ void AppWindow::optimizeTunnelNetwork(bool remeasure)
   const bool saveRoute=field.routeChanged || field.route.previewPending;
   field.route.previewPending=false;
   const auto staged=saveRoute ? tunnel_route::configBytes(field.route) : QByteArray();
-  if ((saveRoute && staged.isEmpty()) || !saveTunnelDevices(staged)) {
+  if(jointRequest){
+    if((saveRoute && staged.isEmpty()) || !runRangeFit(true,previous,staged)){
+      tunnelDevices_=previous;return;
+    }
+  } else if ((saveRoute && staged.isEmpty()) || !saveTunnelDevices(staged)) {
     tunnelDevices_=previous;
     log("network_cancelled",{{"reason","save_failed"}});
     QMessageBox::warning(this,title,tr("工程保存失败"));
@@ -612,5 +642,5 @@ void AppWindow::optimizeTunnelNetwork(bool remeasure)
   }
   tunnelStatus_->setText(summary);
   if (auto* compare=findChild<QComboBox*>("compareTunnelSurvey")) compare->setCurrentIndex(0);
-  if (!remeasure) renderTunnelMap(true);
+  if (!remeasure || jointRequest) renderTunnelMap(true);
 }

@@ -142,6 +142,34 @@ bool Measurement::needsBridge(const QString& key, const Stations& stations) cons
 
 // A new station only becomes a reference once several independent rounds
 // agree. The caller owns this temporary network until the batch is applied.
+void Measurement::orderForced(QStringList& keys) const
+{
+  if (!forced.enabled) return;
+  const auto priority=[&](const QString& key) {
+    if (nodes.value(key).initial) return 0;
+    if (tunnel_forced::isFree(forced,key)) return 1;
+    const int segment=tunnel_forced::segmentOf(forced,key);
+    if (segment>0 && segment<=forced.turns.size()) {
+      const auto& turn=forced.turns[segment-1];
+      if (turn.first==key) return 3*segment+1;
+      if (turn.second==key) return 3*segment+2;
+    }
+    return 3*segment;
+  };
+  std::stable_sort(keys.begin(),keys.end(),[&](const auto& a,const auto& b){
+    const int x=priority(a),y=priority(b);
+    return x==y ? a.right(6)<b.right(6) : x<y;
+  });
+}
+
+tunnel_forced::Sites Measurement::batchSites(const Stations& stations) const
+{
+  tunnel_forced::Sites sites;
+  for (auto it=nodes.cbegin();it!=nodes.cend();++it)
+    sites[it.key()]={stations.value(it.key()).original,it->initial,stations.contains(it.key()),true};
+  return sites;
+}
+
 bool Measurement::initializeStation(
     const QString& key, Stations& stations, NetworkPreview& preview) const
 {
@@ -171,6 +199,7 @@ bool Measurement::initializeStation(
       const auto peer=nodes.value(ref);
       const auto& range=fit.ranges[i];
       observations.append(QJsonObject{{"station",ref},{"round",round+1},{"group",links.value(key).value(ref)+1},
+          {"original",original.value({links.value(key).value(ref),round})},
           {"distance_m",range.distance},{"anchor_z_m",peer.height},{"anchor_fixed_ms",peer.confirmed ? peer.fixedAt : fixedMs},
           {"anchor_x_m",range.anchor.x()},{"anchor_y_m",range.anchor.y()}});
     }
@@ -195,8 +224,9 @@ bool Measurement::initializeStation(
     if (QLineF(estimate.position,mean).length()>repeatLimit)
       return reject(QObject::tr("本批初算轮次间偏差超限"));
   }
-  const auto best=*std::min_element(estimates.cbegin(),estimates.cend(),
+  const auto bestIt=std::min_element(estimates.cbegin(),estimates.cend(),
       [](const auto& a,const auto& b){return a.rmse<b.rmse;});
+  const auto& best=*bestIt;
   auto seed=best.position;
   QPointF axis;
   QJsonObject survey{{"source","automatic"},{"measurement_id",batch},{"target",key},{"target_z_m",node.height},
@@ -227,11 +257,34 @@ bool Measurement::initializeStation(
       references+=section.walls[side].anchors;
     }
   }
+  if (forced.enabled) {
+    survey["forced_config"]=QString::fromUtf8(tunnel_forced::encode(forced));
+    survey["constraint_mode"]="free";
+    survey["free_rmse_m"]=best.rmse;
+    for (const auto& ranges:roundRanges)
+      if (!(rangeResidual(ranges,best.position)<=limit)) return reject(QObject::tr("初算点跨轮残差超限，请复测"));
+    if (!tunnel_forced::isFree(forced,key)) {
+      tunnel_forced::Axis line;
+      auto error=tunnel_forced::axisFor(forced,batchSites(stations),key,line);
+      if (!error.isEmpty()) return reject(error);
+      error=tunnel_forced::solve(line,key,best.position,node.height,observations,acceptedIds,limit,seed);
+      if (!error.isEmpty()) return reject(error);
+      for (const auto& ranges:roundRanges)
+        if (!(rangeResidual(ranges,seed)<=limit)) return reject(QObject::tr("强制点跨轮残差超限，请复测"));
+      axis=line.u;
+      references+=line.refs;
+      survey["wall_refs"]=QJsonArray::fromStringList(line.refs);
+      survey["constraint_mode"]="forced";
+      survey["segment"]=line.segment;
+      survey["route_side"]=forced.sides.value(key);
+      survey["candidate_rmse_m"]=rangeResidual(roundRanges[bestIt-estimates.cbegin()],seed);
+    }
+  }
   references.removeDuplicates();
   survey["used_wall"]=!axis.isNull();
   survey["original_x"]=seed.x();
   survey["original_y"]=seed.y();
-  survey["selected_rmse_m"]=best.rmse;
+  survey["selected_rmse_m"]=survey["candidate_rmse_m"].toDouble(best.rmse);
   decision["accepted"]=true;
   decision["selected_round"]=best.number;
   decision["seed_x_m"]=seed.x();
@@ -315,6 +368,30 @@ void Measurement::fillMissing(Stations& stations, NetworkPreview& preview) const
   for (auto it=nodes.cbegin();it!=nodes.cend();++it)
     if (!it->confirmed && !skipped.contains(it.key()) && !stations.contains(it.key()))
       unresolved.append(it.key());
+  orderForced(unresolved);
+  if (forced.enabled) {
+    // Keep the same dependency order as live acquisition, including failed corners.
+    for (const auto& key:std::as_const(unresolved)) {
+      if (!tunnel_forced::isFree(forced,key)) {
+        tunnel_forced::Axis axis;
+        const auto issue=tunnel_forced::axisFor(forced,batchSites(stations),key,axis);
+        if (!issue.isEmpty()) { preview.skipped[key]=issue; continue; }
+      }
+      initializeStation(key,stations,preview);
+    }
+    // A newly measured turn closes the upper bound of the preceding segment.
+    const auto sites=batchSites(stations);
+    for (const auto& key:std::as_const(unresolved)) {
+      if (!stations.contains(key) || tunnel_forced::isFree(forced,key)) continue;
+      tunnel_forced::Axis axis;
+      if (!tunnel_forced::axisFor(forced,sites,key,axis).isEmpty() ||
+          !axis.contains(stations.value(key).original)) {
+        preview.skipped[key]=QObject::tr("坐标超出本批交点范围，请核对段号");
+        stations.remove(key);
+      }
+    }
+    return;
+  }
   QMap<QString,int> tried;
   bool advanced=true;
   while (advanced && !unresolved.isEmpty()) {
@@ -427,9 +504,13 @@ NetworkPreview Measurement::fitNetwork(Stations stations, NetworkPreview preview
       else if (exclusions.contains({i,round})) reason=exclusions.value({i,round});
       else if (!stations.contains(a) || !stations.contains(b)) reason="station_excluded";
       else if (!keep[i][round]) reason="inconsistent_or_insufficient_rounds";
-      const QJsonObject observation{{"group",i+1},{"round",round+1},{"target",a},{"station",b},
+      QJsonObject observation{{"group",i+1},{"round",round+1},{"target",a},{"station",b},
+          {"original",original.value({i,round})},{"az",nodes.value(a).height},{"bz",nodes.value(b).height},
           {"distance_m",distance},{"used",reason.isEmpty()},{"skip_reason",reason}};
       preview.observations.append(observation);
+      // Deployment stamps belong to persisted observations, not solver diagnostics.
+      observation["a_fixed"]=nodes.value(a).initial?nodes.value(a).fixedAt:fixedMs;
+      observation["b_fixed"]=nodes.value(b).initial?nodes.value(b).fixedAt:fixedMs;
       byStation[a].append(observation);
       byStation[b].append(observation);
       if (reason.isEmpty()) ranges.append({a,b,distance});
@@ -517,6 +598,17 @@ NetworkPreview Measurement::fitNetwork(Stations stations, NetworkPreview preview
     if (node.confirmed && node.survey["source"]!="automatic") {
       live["manual_x"]=node.first.x();
       live["manual_y"]=node.first.y();
+    }
+    if (forced.enabled) {
+      const auto survey=preview.surveys.value(key);
+      live["free_x_m"]=survey["raw_x_m"];
+      live["free_y_m"]=survey["raw_y_m"];
+      live["free_rmse_m"]=survey["free_rmse_m"];
+      live["candidate_x_m"]=it->position.x();
+      live["candidate_y_m"]=it->position.y();
+      live["candidate_rmse_m"]=survey["selected_rmse_m"];
+      for (const auto& field:{"constraint_mode","segment","route_side","used_wall"})
+        if (survey.contains(field)) live[field]=survey[field];
     }
     preview.liveSurveys[key]=live;
   }

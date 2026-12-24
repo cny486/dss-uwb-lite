@@ -56,6 +56,94 @@ inline QDialogButtonBox* buttons(QWidget* parent)
     return box;
 }
 
+inline bool editWidths(QWidget* owner,QStringList stations,double first,double tolerance,
+                       QVector<WidthStep>& draft)
+{
+    QDialog dialog(owner);
+    dialog.setWindowTitle(QStringLiteral("分段宽度 · 辅助约束"));
+    styleDialog(dialog);
+    stations.removeDuplicates();
+    stations.sort();
+    auto* layout=new QVBoxLayout(&dialog);
+    auto* tip=new QLabel(QStringLiteral("首段沿用主面板 %1 ± %2 m。新段从起始 UUID 本站开始，按末六位排序。\n"
+        "可选择推进站或输入唯一尾号。确认后请点「应用约束」。").arg(first).arg(tolerance));
+    tip->setWordWrap(true);
+    layout->addWidget(tip);
+    auto* table=new QTableWidget(0,4);
+    table->setObjectName("widthSteps");
+    table->setHorizontalHeaderLabels({"起始 UUID（含）","宽度 (m)","允许偏差 ± (m)","操作"});
+    table->horizontalHeader()->setSectionResizeMode(0,QHeaderView::Stretch);
+    for(int col:{1,2,3}) table->setColumnWidth(col,col==3?96:144);
+    table->verticalHeader()->setDefaultSectionSize(48);
+    table->setMinimumWidth(590);
+    layout->addWidget(table);
+    auto append=[=](const WidthStep& step){
+        const int i=table->rowCount();
+        table->insertRow(i);
+        auto* key=new QComboBox;
+        key->setEditable(true);
+        key->setInsertPolicy(QComboBox::NoInsert);
+        key->setCompleter(nullptr);
+        key->addItems(stations);
+        key->setCurrentIndex(-1);
+        key->setEditText(step.start);
+        key->setProperty("original",step.start);
+        key->lineEdit()->setPlaceholderText(QStringLiteral("选择或输入站号"));
+        table->setCellWidget(i,0,key);
+        for(int col:{1,2}){
+            auto* spin=new QDoubleSpinBox;
+            spin->setDecimals(3);
+            spin->setRange(0,500);
+            spin->setSingleStep(0.05);
+            spin->setValue(col==1?step.width:step.tolerance);
+            table->setCellWidget(i,col,spin);
+        }
+        auto* remove=new QPushButton(QStringLiteral("删除"));
+        table->setCellWidget(i,3,remove);
+        QObject::connect(remove,&QPushButton::clicked,table,[table,remove]{
+            for(int row=0;row<table->rowCount();++row)
+                if(table->cellWidget(row,3)==remove){table->removeRow(row);break;}
+        });
+    };
+    for(const auto& step:std::as_const(draft)) append(step);
+    auto* error=errorLabel(&dialog);
+    layout->addWidget(error);
+    auto* actions=buttons(&dialog);
+    auto* add=actions->addButton(QStringLiteral("添加下一段"),QDialogButtonBox::ActionRole);
+    add->setObjectName("addWidthStep");
+    actions->button(QDialogButtonBox::Save)->setText(QStringLiteral("确认分段"));
+    layout->addWidget(actions);
+    auto value=[table](int row,int col){
+        return static_cast<QDoubleSpinBox*>(table->cellWidget(row,col))->value();
+    };
+    QObject::connect(add,&QPushButton::clicked,&dialog,[=]{
+        const int last=table->rowCount()-1;
+        append({{},last<0?first:value(last,1),last<0?tolerance:value(last,2)});
+        table->scrollToBottom();
+        table->cellWidget(last+1,0)->setFocus();
+    });
+    QObject::connect(actions,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);
+    QObject::connect(actions,&QDialogButtonBox::accepted,&dialog,[&]{
+        QVector<WidthStep> next;
+        QString issue;
+        for(int i=0;i<table->rowCount();++i){
+            const auto* input=static_cast<QComboBox*>(table->cellWidget(i,0));
+            QString key;
+            if(!settings::resolveStation(input->currentText(),stations,input->property("original").toString(),key,issue)){
+                error->setText(issue);
+                return;
+            }
+            next.append(WidthStep{key,value(i,1),value(i,2)});
+        }
+        issue=settings::validateWidths(next);
+        if(!issue.isEmpty()){error->setText(issue);return;}
+        draft=next;
+        dialog.accept();
+    });
+    dialog.resize(710,410);
+    return dialog.exec()==QDialog::Accepted;
+}
+
 inline bool editTurn(QWidget* owner,const QStringList& stations,Config& staged,int& index)
 {
     const Turn old=index<0 ? Turn{} : staged.turns.at(index);

@@ -1,3 +1,5 @@
+#include "FreeWorkspaceReset.h"
+#include "ProjectDebugLog.h"
 #include <QCryptographicHash>
 #include <QSaveFile>
 #include <QTemporaryFile>
@@ -201,10 +203,12 @@ void AppWindow::updateProjectPanel() {
     }
     entries.sort();
     const auto title = projectBadge_->fontMetrics().elidedText(name, Qt::ElideMiddle, 160);
+    const auto forced=tunnel_forced::load(workSettings());
+    const auto mode=forced.enabled ? tr("强制隧道 · %1 段").arg(forced.turns.size()+1) : tr("自由模式");
     const auto summary = active
         ? tr("工程：%1 · 登记 %2  在线 %3  可用 %4%5").arg(title).arg(projectMembers_.size()).arg(lastSensors_.size()).arg(available).arg(projectReady_ ? QString() : tr(" · 未同步，业务暂停"))
-        : tr("自由模式 · 在线 %1").arg(lastSensors_.size());
-    projectBadge_->setText(summary);
+        : tr("%1 · 在线 %2").arg(mode).arg(lastSensors_.size());
+    projectBadge_->setText(active && forced.enabled ? mode+" · "+summary : summary);
     projectBadge_->setToolTip(active ? projectRoot_ : defaultWorkspace());
     if(auto* button=findChild<QPushButton*>("projectShortcut")) {
         button->setText(active && !projectReady_ ? tr("工程未同步") : title);
@@ -220,10 +224,13 @@ void AppWindow::projectControls(QWidget* page,QVBoxLayout* layout){
     auto* row=new QHBoxLayout;layout->addLayout(row);
     auto btn=[row](QString label){auto* b=new QPushButton(label);row->addWidget(b);return b;};
     auto* create=btn(tr("新建工程"));auto* open=btn(tr("继续工程"));auto* close=btn(tr("结束工程"));
+    auto* reset=btn(tr("重置自由工程"));
+    reset->setObjectName("resetFreeWorkspace");
+    reset->setToolTip(tr("清除自由工程的布设、测距和定位记录，保留标定和设备连接。"));
     auto* folder=btn(tr("打开目录"));auto* sync=btn(tr("重新同步"));row->addStretch();
     auto* join=btn(tr("加入所选"));auto* remove=btn(tr("移出所选"));
     auto* path=new QLabel;path->setTextFormat(Qt::PlainText);layout->addWidget(path);
-    auto update=[=,this]{bool active=!projectRoot_.isEmpty();create->setEnabled(!active);open->setEnabled(!active);close->setEnabled(active);join->setEnabled(active);remove->setEnabled(active);path->setText((active?tr("工程目录："):tr("公共目录："))+workRoot());};
+    auto update=[=,this]{bool active=!projectRoot_.isEmpty();reset->setEnabled(!active);create->setEnabled(!active);open->setEnabled(!active);close->setEnabled(active);join->setEnabled(active);remove->setEnabled(active);path->setText((active?tr("工程目录："):tr("公共目录："))+workRoot());};
     connect(this,&AppWindow::workspaceChanged,page,update);update();
     connect(create,&QPushButton::clicked,page,[this]{
         auto parent=QFileDialog::getExistingDirectory(this,tr("选择工程保存位置"),QFileInfo(defaultWorkspace()).absolutePath());if(parent.isEmpty())return;
@@ -234,6 +241,40 @@ void AppWindow::projectControls(QWidget* page,QVBoxLayout* layout){
     });
     connect(open,&QPushButton::clicked,page,[this]{auto p=QFileDialog::getExistingDirectory(this,tr("选择工程目录"),QFileInfo(defaultWorkspace()).absolutePath());if(!p.isEmpty())changeProject(p,false);});
     connect(close,&QPushButton::clicked,page,[this]{if(QMessageBox::question(this,tr("结束工程"),tr("结束后恢复自由模式，全部在线设备均可参与。"))==QMessageBox::Yes)changeProject({},false);});
+    connect(reset,&QPushButton::clicked,page,[this]{
+        const auto busy=[this]{
+            return !projectRoot_.isEmpty() || projectBusy() || remeasureDialog_ || uwbWaitLoop_ ||
+                std::any_of(navigation_.cbegin(),navigation_.cend(),[](const auto& nav){return nav.active();});
+        };
+        const auto title=tr("重置自由工程");
+        if(busy()){QMessageBox::information(this,title,tr("请先结束独立工程，停止定位并等待测距、标定等任务结束。"));return;}
+        const auto epoch=projectEpoch_;
+        QMessageBox ask(QMessageBox::Warning,title,tr("确定清除自由工程的全部布设记忆？"),QMessageBox::Cancel,this);
+        ask.setInformativeText(tr("将删除基站分工和坐标、测距明细、轨迹、历史对比、扫码记录、隧道设置和工程日志，定位参数恢复默认。此操作无法撤销。\n\n保留在线连接、设备标定、全局设置和其他独立工程。"));
+        auto* yes=ask.addButton(tr("确认重置"),QMessageBox::DestructiveRole);
+        ask.setDefaultButton(QMessageBox::Cancel);
+        ask.exec();
+        if(ask.clickedButton()!=yes)return;
+        if(epoch!=projectEpoch_ || busy()){QMessageBox::information(this,title,tr("工作区或任务状态已变化，请稍后重试。"));return;}
+        if(projectDebugLog_)projectDebugLog_->stop();
+        QString error;
+        if(!free_workspace::reset(defaultWorkspace(),error)){
+            if(projectDebugLog_ && uwbViewDebugEnabled_)projectDebugLog_->start();
+            QMessageBox::warning(this,title,error);return;
+        }
+        tunnelRangeStage_.clear();
+        tunnelMapLayers_=CurrentMap;
+        remeasureMap_.reset();
+        if(auto* joint=findChild<QCheckBox*>("freeJointFit"))joint->setChecked(false);
+        if(!changeProject({},false)){
+            QMessageBox::warning(this,title,tr("文件已重置，重新加载失败，请重启上位机。"));return;
+        }
+        emit tunnelSectionChanged();
+        refreshTunnelDevices();
+        projectLog(tr("重置自由工程"));
+        if(!error.isEmpty())QMessageBox::warning(this,title,error);
+        else statusBar()->showMessage(tr("已重置自由工程，请重新指定初始基站。"),8000);
+    });
     connect(folder,&QPushButton::clicked,page,[this]{QDesktopServices::openUrl(QUrl::fromLocalFile(workRoot()));});
     connect(sync,&QPushButton::clicked,page,[this]{if(!projectBusy())syncProject();});
     auto edit=[this](bool add){QStringList ids;for(auto index:projectTable_->selectionModel()->selectedRows())ids<<projectTable_->item(index.row(),0)->text();

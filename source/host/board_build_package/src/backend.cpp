@@ -1,5 +1,5 @@
 #include "backend.h"
-#include "../../common/DistanceProfile.h"
+#include "../../common/RangeModel.h"
 #include "base64.h"
 #include "logger.h"
 #include "uuid_proto.h"
@@ -6847,6 +6847,10 @@ void SplitBackendServer::load_uwb_calibration_cache(){
         ? static_cast<size_t>(value["received_sample_count"].as_number())
         : entry.sample_count;
       entry.average_meters = value["average_meters"].as_number();
+      if(value.contains("range_model")){
+        entry.range_model=value["range_model"].as_string();
+        distance_profile::Model::decode(entry.range_model);
+      }
       if (value.contains("query_meters")) entry.query_meters = value["query_meters"].as_number();
       entry.actual_meters = value.contains("actual_meters") ? value["actual_meters"].as_number() : static_cast<double>(entry.coord_meters);
       entry.offset_meters = value["offset_meters"].as_number();
@@ -6949,6 +6953,7 @@ void SplitBackendServer::save_uwb_calibration_cache(const simple_json::Value* ap
     value["sample_count"] = static_cast<int>(entry.sample_count);
     value["received_sample_count"] = static_cast<int>(entry.received_sample_count);
     value["average_meters"] = entry.average_meters;
+    if(!entry.range_model.empty()) value["range_model"]=entry.range_model;
     if (entry.query_meters > 0) value["query_meters"] = entry.query_meters;
     value["actual_meters"] = entry.actual_meters;
     value["offset_meters"] = entry.offset_meters;
@@ -6982,6 +6987,7 @@ bool SplitBackendServer::apply_uwb_calibration(uint8_t channel,
                                                double* offset_meters,
                                                std::string* source) const {
   BackendUwbBiasTable table;
+  std::map<uint32_t,std::string> profiles;
   {
     std::lock_guard<std::mutex> lk(uwb_calibration_mtx_);
     for (const auto& item : uwb_calibration_by_key_) {
@@ -6989,6 +6995,7 @@ bool SplitBackendServer::apply_uwb_calibration(uint8_t channel,
       const auto ch = static_cast<uint32_t>(entry.channel);
       const double x = entry.query_meters > 0 ? entry.query_meters : entry.actual_meters;
       table[ch][x] = entry.offset_meters;
+      if(!entry.range_model.empty()) profiles[ch]=entry.range_model;
       // Only legacy profiles participate in the historical cross-channel fallback.
       if (entry.query_meters < 0 && ch != 0 && !table[0].count(x)) table[0][x] = entry.offset_meters;
     }
@@ -6997,7 +7004,16 @@ bool SplitBackendServer::apply_uwb_calibration(uint8_t channel,
   const bool hasChannelTable = table.find(ch) != table.end() && !table[ch].empty();
   const bool hasFallbackTable = table.find(0) != table.end() && !table[0].empty();
   if (!hasChannelTable && !hasFallbackTable) return false;
-  const double offset = backend_resolve_uwb_bias(table, raw_distance_meters, ch);
+  const auto key=hasChannelTable?ch:0;
+  double offset=backend_resolve_uwb_bias(table,raw_distance_meters,ch);
+  if(profiles.count(key)){
+    auto model=distance_profile::Model::decode(profiles.at(key));
+    offset=model.correction(table.at(key),raw_distance_meters);
+    if(!std::isfinite(offset) || !(raw_distance_meters+offset>0 && raw_distance_meters+offset<=1000)){
+      if(corrected_distance_meters) *corrected_distance_meters=0;
+      return false;
+    }
+  }
 
   if (corrected_distance_meters) *corrected_distance_meters = raw_distance_meters + offset;
   if (offset_meters) *offset_meters = offset;

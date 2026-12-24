@@ -27,7 +27,9 @@ void SplitBackendServer::apply_distance_profile(SOCKET socket, const std::string
         throw std::invalid_argument("invalid calibration round count");
       groups[mm].push_back(distance_profile::trimmedMean(samples));
     }
-    if (groups.empty()) throw std::invalid_argument("empty calibration");
+    const auto encoded=params.contains("range_model")?params["range_model"].as_string():std::string{};
+    const auto model=distance_profile::Model::decode(encoded);
+    if (groups.empty() && (replace || encoded.empty())) throw std::invalid_argument("empty calibration");
     std::scoped_lock lock(map_mtx_,uwb_calibration_mtx_);
     if (scope_epoch_.empty() || request["scope_epoch"].as_string()!=scope_epoch_)
       throw std::invalid_argument("stale project");
@@ -54,6 +56,20 @@ void SplitBackendServer::apply_distance_profile(SOCKET socket, const std::string
       next[make_uwb_calibration_key(e.channel,e.coord_meters)]=e;
     }
     std::set<double> knots;
+    distance_profile::Knots values;
+    for(auto& item:next){
+      auto& e=item.second;
+      if(e.channel!=channel) continue;
+      if(model.mode && e.query_meters<=0) throw std::invalid_argument("legacy profile requires new calibration");
+      e.range_model=encoded;
+      values[e.query_meters>0?e.query_meters:e.actual_meters]=e.offset_meters;
+    }
+    if(values.empty() || ((model.mode || model.extend) && values.size()<2)) throw std::invalid_argument("insufficient points");
+    if(model.mode){
+      auto base=model;
+      if(!base.fit(values) || std::abs(base.a0-model.a0)>1e-5 || std::abs(base.b0-model.b0)>1e-4)
+        throw std::invalid_argument("stale calibration");
+    }
     for (const auto& item : next) {
       const auto& e=item.second;
       if (e.channel==channel && !knots.insert(e.query_meters>0 ? e.query_meters : e.actual_meters).second)

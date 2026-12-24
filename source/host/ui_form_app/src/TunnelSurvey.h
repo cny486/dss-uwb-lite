@@ -1,5 +1,6 @@
 #pragma once
 #include "TunnelNetwork.h"
+#include "TunnelForced.h"
 #include "TunnelPlanar.h"
 #include <QSet>
 
@@ -92,10 +93,14 @@ struct Measurement {
   int rounds = 0;
   bool freeCoordinates = true;
   bool sequentialOnly = false;
+  tunnel_forced::Config forced;
+  void orderForced(QStringList& keys) const;
+  tunnel_forced::Sites batchSites(const Stations& stations) const;
   qint64 started = 0;
   QMap<QString,QString> skipped;
   QVector<Pair> pairs;
   QVector<QVector<double>> distances;
+  QMap<QPair<int,int>,QJsonObject> original;
   QMap<QString,Links> links;
   QMap<QPair<int,int>,QString> exclusions;
   void useFixedControlsOnly();

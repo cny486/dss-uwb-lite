@@ -22,6 +22,7 @@ bool AppWindow::measureTunnelNetwork(NetworkMeasurement& field)
   field.pairs.clear();
   field.links.clear();
   field.distances.clear();
+  field.original.clear();
   field.exclusions.clear();
   field.skipped.clear();
   field.fixedMs=0;
@@ -78,6 +79,7 @@ bool AppWindow::measureTunnelNetwork(NetworkMeasurement& field)
   std::stable_sort(ordered.begin(),ordered.end(),[](const QString& a,const QString& b) {
     return a.right(6).toUpper()<b.right(6).toUpper();
   });
+  field.orderForced(ordered);
   const auto plan=tunnel_network::firstFixPairs(ordered,fixedStations);
   QMap<QString,QVector<int>> tasks;
   const auto addPair=[&](const tunnel_network::Pair& pair, const QString& selection,const QString& targetKey) {
@@ -207,6 +209,7 @@ bool AppWindow::measureTunnelNetwork(NetworkMeasurement& field)
       if (std::isfinite(distance) && distance>0) {
         auto& destination=verification ? *verification : static_cast<tunnel_network::Measurement&>(field);
         destination.distances[group][round]=distance;
+        destination.original[{group,round}]=report.originalByGroup.value(group+1);
       }
       if (retry || extra) {
         tracePosition("network_supplement",{{"group",group+1},{"station",peerFor(pair)},{"phase",phase},
@@ -499,7 +502,7 @@ bool AppWindow::measureTunnelNetwork(NetworkMeasurement& field)
       }
     }
     if (!solved) {
-      networkStatus_[key].stage=backfill ? tr("待联合解算") : tr("待回补");
+      networkStatus_[key].stage=field.forced.enabled ? tr("已跳过") : backfill ? tr("待联合解算") : tr("待回补");
       return true;
     }
     return inspectRoute(key);
@@ -507,6 +510,16 @@ bool AppWindow::measureTunnelNetwork(NetworkMeasurement& field)
   for (const auto& key:ordered) {
     if (fixedStations.contains(key)) continue;
     tunnelMeasuringKey_=key;
+    if (field.forced.enabled && !tunnel_forced::isFree(field.forced,key)) {
+      tunnel_forced::Axis axis;
+      const auto issue=tunnel_forced::axisFor(field.forced,field.batchSites(usableStations()),key,axis);
+      if (!issue.isEmpty()) {
+        field.skipped[key]=issue;
+        networkStatus_[key].stage=tr("已跳过");
+        networkStatus_[key].reason=issue;
+        continue;
+      }
+    }
     const auto scheduled=tasks.value(key);
     for (int round=0;round<field.rounds;++round) {
       if (!control.running() || !collect(scheduled,round,"scheduled") || !validate(key,round)) return false;
@@ -515,7 +528,7 @@ bool AppWindow::measureTunnelNetwork(NetworkMeasurement& field)
   }
   // Later stations may now provide enough independent references for a
   // skipped station, including links already measured in the opposite order.
-  for (auto it=ordered.crbegin();it!=ordered.crend();++it) {
+  for (auto it=ordered.crbegin();!field.forced.enabled && it!=ordered.crend();++it) {
     const auto& key=*it;
     if (fixedStations.contains(key) || stations.contains(key) || !online(key)) continue;
     tunnelMeasuringKey_=key;

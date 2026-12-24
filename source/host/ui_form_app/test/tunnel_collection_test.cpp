@@ -44,6 +44,7 @@ struct AppWindow : QWidget {
   struct UwbAutoRunReport {
     bool started=false,completed=false,cancelled=false;
     QHash<int,double> rangesByGroup;
+    QHash<int,QJsonObject> originalByGroup;
   };
   struct AutoUwbScheduleItem {
     int round=0, group=0, senderIndex=0, targetIndex=0;
@@ -124,6 +125,7 @@ struct AppWindow : QWidget {
         ++packets;
         if (distance>0) ++matched;
         report->rangesByGroup[item.group]=distance;
+        report->originalByGroup[item.group]={{"raw_m",distance},{"channel",4}};
         feedback(item.group,distance>0 ? QStringLiteral("成功") : QStringLiteral("超时"));
         continue;
       }
@@ -149,6 +151,7 @@ struct AppWindow : QWidget {
         }
         ++packets;
         report->rangesByGroup[item.group]=distance;
+        report->originalByGroup[item.group]={{"raw_m",distance},{"channel",4}};
         feedback(item.group,distance>0 ? QStringLiteral("成功") : QStringLiteral("超时"));
         continue;
       }
@@ -161,6 +164,7 @@ struct AppWindow : QWidget {
       if (independent && failCheck) distance=0;
       ++packets;
       report->rangesByGroup[item.group]=distance;
+        report->originalByGroup[item.group]={{"raw_m",distance},{"channel",4}};
       feedback(item.group,distance>0 ? QStringLiteral("成功") : QStringLiteral("超时"));
     }
     report->completed=true;
@@ -259,6 +263,10 @@ void checkFreshStarts() {
     require(w.measureTunnelNetwork(m),"fresh batch stopped "+w.status.text());
     require(visible==22,"map did not show all provisional stations");
     const auto out=checkNetwork(w,m,18);
+    for(auto entry:out.observations){
+      auto o=entry.toObject();
+      if(o["used"].toBool()) require(o["original"].toObject()["raw_m"].toDouble()==o["distance_m"].toDouble(),"raw group mismatch");
+    }
     require(out.autoApply(project)==(run==0),"replacements require project preview");
     if (!run) baseline=out;
     // Logged observations include both endpoints, group number, round, raw
@@ -618,6 +626,34 @@ int main(int argc,char** argv) {
   checkExit(w,true);
   checkLostRounds();
   checkFreshStarts();
+  for (bool missing:{false,true}) {
+    AppWindow turn;
+    auto m=setup(turn,60,true,6);
+    m.sequentialOnly=true;
+    auto& c=m.forced;
+    c.enabled=true;c.width=4;c.start=id(1);c.forward=id(3);
+    c.turns={{id(9),id(8),90,0}};
+    c.sides={{id(1),0},{id(3),0},{id(5),0},{id(6),1},{id(7),0},
+             {id(8),1},{id(9),0},{id(10),tunnel_forced::FreeStation}};
+    c.segments={{id(5),2},{id(6),2},{id(7),1},{id(8),1},{id(9),1}};
+    turn.truth[id(5)]={7,12};turn.truth[id(6)]={7,8};
+    turn.truth[id(7)]={-2,6};turn.truth[id(8)]={2,8};
+    turn.truth[id(9)]={-2,12};turn.truth[id(10)]={0,5};
+    if (missing) turn.tunnelOnlineIps_.remove(id(9));
+    require(turn.measureTunnelNetwork(m),"forced acquisition");
+    auto result=m.solve();
+    require(result.iterations.isEmpty() && !turn.events["network_route_check"],"unexpected free fit");
+    for (int i=5;i<=10;++i) {
+      const auto key=id(i);
+      const auto r=result.results.value(key);
+      if (missing && i!=7 && i!=10) {
+        require(!r.accepted && result.skipped.contains(key),"missing turn reused previous fix");
+      } else {
+        require(r.accepted && QLineF(r.position,turn.truth[key]).length()<1e-5,
+                key+" forced coordinate "+result.skipped.value(key));
+      }
+    }
+  }
   std::puts("offline collection checks passed");
   return EXIT_SUCCESS;
 }

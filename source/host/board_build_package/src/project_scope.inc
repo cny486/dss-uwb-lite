@@ -52,6 +52,7 @@ simple_json::Value SplitBackendServer::scope_snapshot_locked(){
   for(const auto& item:uwb_calibration_by_key_){
     const auto& e=item.second;auto v=simple_json::object();
     v["channel"]=e.channel;v["coord_meters"]=e.coord_meters;v["actual_meters"]=e.actual_meters;
+    if(!e.range_model.empty()) v["range_model"]=e.range_model;
     if(e.query_meters>0) v["query_meters"]=e.query_meters;
     v["offset_meters"]=e.offset_meters;v["uuid6"]=e.uuid6;v["updated_at"]=e.updated_at;
     snapshot["entries"].as_array().push_back(v);
@@ -76,6 +77,10 @@ void SplitBackendServer::set_project_scope(SOCKET s,const std::string& id,const 
         double ch=v["channel"].as_number();if(!(ch>=0 && ch<=255 && int(ch)==ch))throw std::invalid_argument("channel");
         e.channel=int(ch);e.coord_meters=v["coord_meters"].as_number();e.actual_meters=v["actual_meters"].as_number();e.offset_meters=v["offset_meters"].as_number();
         if(!(e.coord_meters>=0 && e.coord_meters<=1000 && e.actual_meters>=0 && e.actual_meters<=1000 && std::isfinite(e.offset_meters)))throw std::invalid_argument("distance");
+        if(v.contains("range_model")){
+          e.range_model=v["range_model"].as_string();
+          distance_profile::Model::decode(e.range_model);
+        }
         if(v.contains("query_meters")){
           e.query_meters=v["query_meters"].as_number();
           if(!(e.query_meters>0 && e.query_meters<=1000)) throw std::invalid_argument("query distance");

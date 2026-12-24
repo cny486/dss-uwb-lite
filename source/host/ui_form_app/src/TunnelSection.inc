@@ -115,6 +115,10 @@ QWidget* AppWindow::tunnelConstraints(QPushButton* apply)
   row->addWidget(width);
   row->addWidget(new QLabel(tr("±")),0,Qt::AlignCenter);
   row->addWidget(tolerance);
+  auto* segments=new QPushButton;
+  segments->setObjectName("widthSegments");
+  segments->setToolTip(tr("设置每段的起始 UUID、宽度和允许偏差。第一条起始站之前使用左侧宽度。"));
+  row->addWidget(segments);
   auto* lineRow=new QHBoxLayout;
   layout->addLayout(lineRow);
   lineRow->addWidget(lineOn);
@@ -126,6 +130,7 @@ QWidget* AppWindow::tunnelConstraints(QPushButton* apply)
   lineRow->addWidget(new QLabel(tr("贴线偏差")));
   lineRow->addWidget(snap);
   lineRow->addStretch();
+  const bool sharedApply=apply!=nullptr;
   if (!apply) {
     apply=new QPushButton(tr("应用约束"));
     lineRow->addWidget(apply);
@@ -133,14 +138,27 @@ QWidget* AppWindow::tunnelConstraints(QPushButton* apply)
   auto* status=new QLabel;
   status->setWordWrap(true);
   layout->addWidget(status);
+  const auto draftSteps=[segments]{return segments->property("widthSteps").toJsonArray();};
   const auto update=[=,this] {
+    const auto forced=tunnel_forced::load(workSettings());
+    segments->setText(tr("分段宽度（%1）").arg(draftSteps().size()+1));
+    // The map also uses its Apply button for the independent plane and sigma fields.
+    if(!sharedApply) apply->setEnabled(!forced.enabled);
+    for(QWidget* control:QList<QWidget*>{widthOn,width,tolerance,lineOn,snap,segments})
+      control->setEnabled(!forced.enabled);
+    if(forced.enabled) {
+      status->setText(tr("当前生效：强制隧道 · %1 段。宽度、直线和拐点辅助约束已暂停。").arg(forced.turns.size()+1));
+      return;
+    }
     const auto cfg=tunnel_route::loadConfig(workSettings());
     const auto w=width->value(), delta=tolerance->value();
     const bool dirty=widthOn->isChecked()!=cfg.widthEnabled || lineOn->isChecked()!=cfg.lineEnabled ||
-        w!=cfg.width || delta!=cfg.tolerance || snap->value()!=cfg.snap;
+        w!=cfg.width || delta!=cfg.tolerance || snap->value()!=cfg.snap || draftSteps()!=tunnel_route::settings::widthRecords(cfg.widths);
     QString text=dirty ? tr("配置已修改，尚未应用 · ") : QString();
     text+=tr("当前生效：%1").arg(cfg.modeName());
-    if (cfg.widthEnabled)
+    if (cfg.widthEnabled && !cfg.widths.isEmpty())
+      text+=tr(" · 按 UUID 分 %1 段，首段 %2 ± %3 m").arg(cfg.widths.size()+1).arg(cfg.width).arg(cfg.tolerance);
+    else if (cfg.widthEnabled)
       text+=tr(" [%1, %2] m").arg(cfg.width-cfg.tolerance,0,'f',3).arg(cfg.width+cfg.tolerance,0,'f',3);
     if (cfg.lineEnabled) text+=tr(" · 贴线偏差 %1 m").arg(cfg.snap,0,'f',3);
     if (dirty && widthOn->isChecked())
@@ -148,7 +166,8 @@ QWidget* AppWindow::tunnelConstraints(QPushButton* apply)
                     : tr(" · 宽度须大于允许偏差");
     status->setText(text);
   };
-  const auto showDraft=[=](bool wOn,bool lOn,double w,double delta,double distance) {
+  const auto showDraft=[=](bool wOn,bool lOn,double w,double delta,double distance,const QJsonArray& steps) {
+    segments->setProperty("widthSteps",steps);
     QSignalBlocker a(widthOn),b(lineOn),c(width),d(tolerance),e(snap);
     widthOn->setChecked(wOn);
     lineOn->setChecked(lOn);
@@ -158,25 +177,43 @@ QWidget* AppWindow::tunnelConstraints(QPushButton* apply)
     update();
   };
   const auto publish=[=,this] {
-    emit constraintDraftChanged(widthOn->isChecked(),lineOn->isChecked(),width->value(),tolerance->value(),snap->value());
+    emit constraintDraftChanged(widthOn->isChecked(),lineOn->isChecked(),width->value(),tolerance->value(),snap->value(),draftSteps());
   };
   connect(this,&AppWindow::constraintDraftChanged,panel,showDraft);
+  connect(segments,&QPushButton::clicked,panel,[=,this]{
+    const auto epoch=projectEpoch_;
+    const auto file=workSettings();
+    QStringList stations;
+    for(auto it=tunnelDevices_.cbegin();it!=tunnelDevices_.cend();++it)
+      if(it->role==TunnelRole::AdvancingAnchor && (projectRoot_.isEmpty() || projectMembers_.contains(it.key())))
+        stations.append(it.key());
+    for(const auto& id:std::as_const(projectMembers_))
+      if(!tunnelDevices_.contains(id) && tunnelRoleFromUuid(id)==TunnelRole::AdvancingAnchor)
+        stations.append(id);
+    auto steps=tunnel_route::settings::readWidths(draftSteps());
+    if(!tunnel_route::editor::editWidths(panel,stations,width->value(),tolerance->value(),steps)) return;
+    if(epoch!=projectEpoch_ || file!=workSettings() || tunnel_forced::load(file).enabled) return;
+    segments->setProperty("widthSteps",tunnel_route::settings::widthRecords(steps));
+    publish();
+  });
   for (auto* box:{width,tolerance,snap}) connect(box,&QDoubleSpinBox::valueChanged,panel,publish);
   for (auto* box:{widthOn,lineOn}) connect(box,&QCheckBox::toggled,panel,publish);
   const auto reload=[=,this] {
     const auto cfg=tunnel_route::loadConfig(workSettings());
-    showDraft(cfg.widthEnabled,cfg.lineEnabled,cfg.width,cfg.tolerance,cfg.snap);
+    showDraft(cfg.widthEnabled,cfg.lineEnabled,cfg.width,cfg.tolerance,cfg.snap,tunnel_route::settings::widthRecords(cfg.widths));
   };
   connect(this,&AppWindow::workspaceChanged,panel,reload);
   connect(this,&AppWindow::tunnelSectionChanged,panel,update);
   reload();
   connect(apply,&QPushButton::clicked,panel,[=,this] {
+    if(tunnel_forced::load(workSettings()).enabled) return;
     if (tunnelMeasuring_) {
       QMessageBox::information(panel,tr("应用约束"),tr("请在本轮测距或计算结束后应用。"));
       return;
     }
     auto cfg=tunnel_route::loadConfig(workSettings());
     const auto old=tunnel_route::configBytes(cfg);
+    cfg.widths=tunnel_route::settings::readWidths(draftSteps());
     cfg.widthEnabled=widthOn->isChecked();
     cfg.lineEnabled=lineOn->isChecked();
     cfg.width=width->value();
@@ -258,6 +295,8 @@ AppWindow::TunnelRouteState AppWindow::tunnelRouteState(const QString& target,co
 
 QString AppWindow::tunnelRouteSummary() const
 {
+  const auto forced=tunnel_forced::load(workSettings());
+  if (forced.enabled) return tr("强制隧道 · %1 段 · 首段宽 %2 m").arg(forced.turns.size()+1).arg(forced.width);
   const auto state=tunnelRouteState();
   const auto& section=state.current;
   QString next;

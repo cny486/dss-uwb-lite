@@ -1,4 +1,5 @@
 #include "TunnelSurvey.h"
+#include "RangeJoint.h"
 #include "TunnelRounds.h"
 #include "../../common/DistanceProfile.h"
 #include "TunnelRouteFit.h"
@@ -524,8 +525,66 @@ void testWalls()
           "invalid historical axis cannot block free remeasurement");
 }
 }
+void checkSelfCalibration(){
+    using namespace range_joint;
+    check(distance_profile::defaultRounds==10,"default paired rounds");
+    for(int mode:{1,2}){
+        Input in;
+        auto& m=in.model;
+        m.mode=mode;m.varyA=m.varyB=true;
+        for(double d:{2.,6.,10.,16.,25.}) in.knots[d]=mode==1?-.005*d-.1:-.04*std::log(d)-.1;
+        check(m.fit(in.knots) && std::abs(m.b+.1)<1e-10,"fit");
+        check(Model::decode(m.encode()).encode()==m.encode(),"model roundtrip");
+        check(m.correction(in.knots,50)==m.correction(in.knots,25),"clamp");
+        m.extend=true;
+        check(m.correction(in.knots,50)<m.correction(in.knots,25),"extend");
+        in.points={{"1",{0,0}},{"2",{5,0}},{"3",{0,-6}},{"4",{5,-6}},{"5",{12,0}},{"6",{16,-6}}};
+        in.controls={"1","2","3","4"};
+        for(auto a:in.points.keys())for(auto b:in.points.keys())if(a>b && !in.controls.contains(a)){
+            double d=QLineF(in.points[a],in.points[b]).length(),raw=d;
+            for(int i=0;i<14;++i)raw=d-m.correction(in.knots,raw);
+            in.edges.append({a,b,raw});
+        }
+        for(bool forced:{false,true}){
+            in.forced.enabled=forced;in.forced.start="1";in.forced.forward="2";in.forced.width=6;
+            in.forced.sides={{"5",0},{"6",1}};
+            in.points["5"]={12.21,0};in.points["6"]={15.86,-6};
+            auto out=range_joint::solve(in);
+            check(out.fixed.ok(),qPrintable(out.fixed.issue));
+            check(out.joint.ok(),qPrintable(out.joint.issue));
+            check(out.joint.rms<1e-5 && out.joint.model.valid() && out.joint.points["1"]==in.points["1"],"known geometry");
+            auto shifted=in;
+            for(auto& e:shifted.edges)e.raw+=.018;
+            auto drift=range_joint::solve(shifted);
+            check(drift.joint.ok() && drift.joint.rms<drift.fixed.rms && drift.joint.model.valid(),"recover drift");
+            auto replay=range_joint::solve(shifted);
+            check(replay.joint.model.encode()==drift.joint.model.encode(),"deterministic raw replay");
+        }
+        auto locked=in;
+        locked.model.varyA=false;
+        auto onlyB=range_joint::solve(locked);
+        check(onlyB.joint.ok() && onlyB.joint.model.a==m.a,"locked A");
+        locked.knots.erase(locked.knots.begin());
+        locked.knots.erase(locked.knots.begin());
+        locked.knots.erase(locked.knots.begin());
+        auto sparse=range_joint::solve(locked);
+        check(sparse.fixed.ok() && !sparse.joint.ok(),"sparse fallback");
+        in.edges.clear();check(!range_joint::solve(in).fixed.ok(),"no observations");
+        in.forced.turns={{"5","6",90}};
+        in.points["5"]={20,0};in.points["6"]={14,-6};in.points["7"]={20,-14};
+        in.forced.sides["7"]=0;
+        for(auto a:in.points.keys())for(auto b:in.points.keys())if(a>b && !in.controls.contains(a)){
+            double d=QLineF(in.points[a],in.points[b]).length(),raw=d;
+            for(int i=0;i<14;++i)raw=d-m.correction(in.knots,raw);
+            in.edges.append({a,b,raw});
+        }
+        auto turn=range_joint::solve(in);
+        check(turn.fixed.ok() && turn.joint.ok() && turn.joint.rms<1e-5,"paired forced bend");
+    }
+}
 int main()
 {
+    checkSelfCalibration();
     for(int n=1;n<=10;++n) {
         check(tunnel_rounds::required(n)==std::max(1,n-1),"advancing round threshold");
         auto m=survey({1,2});

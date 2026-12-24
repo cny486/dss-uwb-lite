@@ -245,15 +245,28 @@ void AppWindow::initializeTunnelPages()
   remeasure->setObjectName("remeasureTunnelNetwork");
   for (auto* button : {optimize,remeasure})
     button->setMinimumSize(button->sizeHint()+QSize(24,6));
-  optimize->setToolTip(tr("使用工程已保存的历史测距联合优化，可离线使用"));
-  remeasure->setToolTip(tr("每批从固定初始站和本次测距重新计算，不使用旧推进坐标。按 UUID 顺序推进，弯道可独立复测。替换已有坐标前需预览确认。"));
   auto* actions = new QVBoxLayout;
   actions->addWidget(optimize);
   actions->addWidget(remeasure);
   auto* joint=new QCheckBox(tr("自由模式：测后联合优化"),devices);
   joint->setObjectName("freeJointFit");
-  joint->setToolTip(tr("默认逐站定位。勾选后，全部重新推进会固定初始站，联合调整本批推进站，减小测距残差。仅自由模式生效。"));
+  const auto refreshMode=[this,joint,remeasure,optimize] {
+    const bool forced=tunnel_forced::load(workSettings()).enabled;
+    joint->setEnabled(!forced);
+    optimize->setToolTip(forced ? tr("强制隧道需重新测距，请使用「全部重新推进」。") : tr("用已有测距重新定位，无需重新测距，可离线使用。"));
+    remeasure->setToolTip(forced ? tr("按隧道分段重新测距，用本次测距重新定位。")
+        : tr("从初始站重新测距定位，只用本次测距，确认后更新坐标。"));
+  };
+  connect(this,&AppWindow::workspaceChanged,joint,refreshMode);
+  connect(this,&AppWindow::tunnelSectionChanged,joint,refreshMode);
+  refreshMode();
+  joint->setToolTip(tr("勾选后，全部重新推进测距完成时会联合优化本批推进站的位置。"));
   actions->addWidget(joint);
+  auto* selfCal=new QPushButton(tr("整网联合优化…"),devices);
+  selfCal->setObjectName("rangeJoint");
+  selfCal->setToolTip(tr("用已有测距联合优化基站位置和测距补偿参数。"));
+  actions->addWidget(selfCal);
+  connect(selfCal,&QPushButton::clicked,this,&AppWindow::showJointNetwork);
   footer->addLayout(actions);
   deviceLayout->addLayout(footer);
   connect(optimize,&QPushButton::clicked,this,[this]{ optimizeTunnelNetwork(); });
@@ -833,6 +846,16 @@ void AppWindow::createTunnelDeviceRow(int row, const QString& ip, const QString&
   } else if (device.role != TunnelRole::Unknown) {
     auto* xy = new QLabel(coordinates);
     xy->setObjectName(QStringLiteral("tunnelXY"));
+    if (device.role==TunnelRole::AdvancingAnchor) {
+      xy->setTextFormat(Qt::RichText);
+      xy->setToolTip(tr("点击坐标在定位图查看"));
+      connect(xy,&QLabel::linkActivated,this,[this,key] {
+        if (remeasureDialog_ || !tunnelDevices_.value(key).confirmed) return;
+        tunnelDevices_[key].hiddenOnMap=false;
+        tunnelTabs_->setCurrentWidget(tunnelMapPage_);
+        renderTunnelMap(true);
+      });
+    }
     coordinateLayout->addWidget(xy, 2);
     auto* z = coordinate(QStringLiteral("Z"), QString::number(device.height, 'f', 3));
     connect(z, &QLineEdit::editingFinished, this, [this, key, z] {
@@ -1095,8 +1118,10 @@ void AppWindow::refreshTunnelDeviceRows(const QStringList& ips, qint64 now)
     auto* coords = tunnelDevicesTable_->cellWidget(row, 4);
     if (auto* xy = coords->findChild<QLabel*>(QStringLiteral("tunnelXY"))) {
       const QPointF point = device.confirmed ? device.position : fix.position;
-      xy->setText(fix.updatedMs || device.confirmed
-          ? QStringLiteral("X %1 / Y %2").arg(point.x(), 0, 'f', 2).arg(point.y(), 0, 'f', 2) : QStringLiteral("X — / Y —"));
+      const auto text=fix.updatedMs || device.confirmed
+          ? QStringLiteral("X %1 / Y %2").arg(point.x(), 0, 'f', 2).arg(point.y(), 0, 'f', 2) : QStringLiteral("X — / Y —");
+      xy->setText(device.confirmed && device.role==TunnelRole::AdvancingAnchor
+          ? QStringLiteral("<a href='map'>%1</a>").arg(text) : text);
     }
     coords->setEnabled(!tunnelMeasuring_ && !conflict && !tunnelOtaBusy(key) && !writingUuid);
     auto* actions = tunnelDevicesTable_->cellWidget(row, 6);
@@ -1110,7 +1135,8 @@ void AppWindow::refreshTunnelDeviceRows(const QStringList& ips, qint64 now)
       manual->setVisible(editable);
       picker->setEnabled(available && !remeasureDialog_ && tunnelMeasuringKey_ != key);
     }
-    locate->setText(robot ? QStringLiteral("单次定位") : QStringLiteral("定位"));
+    locate->setText(robot ? tr("单次定位") : device.role==TunnelRole::InitialAnchor ? tr("查看") :
+                    device.confirmed ? tr("重新定位") : tr("定位"));
     locate->setEnabled(!tracking && available && !tunnelMeasuring_ && device.role != TunnelRole::Unknown);
     if (auto* realtime = actions->findChild<QCheckBox*>(QStringLiteral("tunnelRealtime"))) {
       const QSignalBlocker blocker(realtime);
@@ -1135,7 +1161,7 @@ void AppWindow::locateTunnelDevice(const QString& key)
     return;
   }
   if (tunnelMeasuring_ || tunnelConflictingKeys_.contains(key)) return;
-  if (device.role == TunnelRole::InitialAnchor || (device.confirmed && !device.canRelocate)) {
+  if (device.role == TunnelRole::InitialAnchor) {
     if (!device.confirmed) {
       tunnelStatus_->setText(QStringLiteral("请在 %1 行输入初始基站坐标").arg(key));
       return;
@@ -1146,9 +1172,14 @@ void AppWindow::locateTunnelDevice(const QString& key)
     return;
   }
   if (device.role == TunnelRole::AdvancingAnchor) {
-    tunnelFixes_.remove(key);
-    measureTunnelTarget(key, true);
-    confirmTunnelAnchor(key);
+    bool retry;
+    do {
+      retry=false;
+      tunnelFixes_.remove(key);
+      measureTunnelTarget(key,true);
+      if (!tunnelFixes_.value(key).updatedMs) break;
+      confirmTunnelAnchor(key,&retry);
+    } while (retry);
   }
 }
 
@@ -1174,7 +1205,7 @@ void AppWindow::setTunnelRobotTracking(const QString& key, bool enabled)
   refreshTunnelDevices();
 }
 
-void AppWindow::confirmTunnelAnchor(const QString& key)
+void AppWindow::confirmTunnelAnchor(const QString& key, bool* retryRequested)
 {
   if (tunnelMeasuring_ || uwbAutoSessionActive_ || calibrationSessionActive_ || singleUwbMeasureWait_.active ||
       !tunnelUuidUpdates_.isEmpty() || tunnelConflictingKeys_.contains(key) || tunnelOtaBusy(key) ||
@@ -1215,6 +1246,17 @@ void AppWindow::confirmTunnelAnchor(const QString& key)
   const auto& data=candidate.survey;
   review.setText(review.text()+tr(" · 残差 %1 m").arg(data["free_rmse_m"].toDouble(),0,'f',3)
                  +'\n'+roundDecisionText(data));
+  const auto original=tunnelDevices_.value(key);
+  if (original.confirmed) {
+    const auto delta=[&](QPointF p){return QString::number(QLineF(original.position,p).length(),'f',3);};
+    QString info=tr("\n原坐标 (%1, %2) m").arg(original.position.x(),0,'f',3).arg(original.position.y(),0,'f',3);
+    if (!strict) info+=tr(" · 初算位移 %1 m").arg(delta(candidate.rawPosition));
+    if (candidate.applyWall) info+=tr(" · 约束位移 %1 m").arg(delta(candidate.wallPoint));
+    if (strict) for (const auto& turn:model.turns)
+      if (turn.first==key || turn.second==key)
+        info+=tr("\n这是转弯交点，更新后请用「全部重新推进」复核后续段。");
+    review.setText(review.text()+info);
+  }
   auto* retry=review.addButton(tr("复测"),QMessageBox::ActionRole);
   auto* raw=strict?nullptr:review.addButton(tr("采用初算点"),QMessageBox::AcceptRole);
   QPushButton* wall=nullptr;
@@ -1235,9 +1277,12 @@ void AppWindow::confirmTunnelAnchor(const QString& key)
   if (projectEpoch_ != reviewEpoch) return;
   if (!useWall && (!raw || review.clickedButton()!=raw)) {
     tracePosition("anchor_cancelled", {{"measurement_id",candidate.measurementId},{"target",key},{"section",candidate.segment}});
-    if (review.clickedButton()==retry && tunnelFixes_.value(key).updatedMs==candidate.updatedMs) {
+    if (tunnelFixes_.value(key).updatedMs==candidate.updatedMs) {
       tunnelFixes_.remove(key);
-      measureTunnelTarget(key,true);
+      if (review.clickedButton()==retry) {
+        if (retryRequested) *retryRequested=true;
+        else measureTunnelTarget(key,true);
+      }
     }
     return;
   }
@@ -1254,6 +1299,7 @@ void AppWindow::confirmTunnelAnchor(const QString& key)
   const auto before=device;
   device.position = useWall ? candidate.wallPoint : candidate.rawPosition;
   device.hiddenOnMap = false;
+  device.skippedInLastBatch = false;
   device.survey = candidate.survey;
   device.survey["original_x"] = device.position.x();
   device.survey["original_y"] = device.position.y();
@@ -1272,6 +1318,10 @@ void AppWindow::confirmTunnelAnchor(const QString& key)
   if (useWall) {device.references += candidate.wallReferences;device.references.removeDuplicates();}
   device.fixedAtMs = candidate.updatedMs;
   if (!saveTunnelDevices()) { device=before; return; }
+  for (auto it=tunnelFixes_.begin();it!=tunnelFixes_.end();) {
+    if (it->references.contains(key) || it->wallReferences.contains(key)) it=tunnelFixes_.erase(it);
+    else ++it;
+  }
   tracePosition("anchor_confirmed",{{"measurement_id",candidate.measurementId},{"target",key},{"section",candidate.segment},{"used_wall",snapped},
       {"used_width",device.survey["used_width"]},{"constraint_mode",data["constraint_mode"]},{"candidate_wall",data["candidate_wall"]},
       {"raw_x_m",candidate.rawPosition.x()},{"raw_y_m",candidate.rawPosition.y()},
@@ -1976,6 +2026,7 @@ void AppWindow::renderTunnelMap(bool fit)
     annotation->position->setCoords(position);
     annotation->setPositionAlignment(Qt::AlignLeft | Qt::AlignBottom);
     annotation->setPadding(QMargins(8, 0, 0, 4));
+    annotation->setProperty("deviceKey", label);
     annotation->setText(label);
     annotation->setColor(graph->pen().color());
   };
@@ -2235,7 +2286,7 @@ void AppWindow::measureTunnelTarget(const QString& uuid, bool advancing, const Q
     }
   }
   auto route=advancing && !model.enabled ? tunnelRouteState(uuid) : TunnelRouteState{};
-  const double width=route.config.widthEnabled ? route.config.width : 0;
+  const double width=route.config.widthEnabled ? route.config.widthFor(uuid).width : 0;
   const qint64 startedMs = availabilityTimeMs();
   tunnel_geometry::Section section = advancing ? route.current : tunnelSection();
   if (model.enabled && !freeStation) {
@@ -2269,8 +2320,7 @@ void AppWindow::measureTunnelTarget(const QString& uuid, bool advancing, const Q
   const bool allAnchors = robot && target.trackingStrategy == TunnelTrackingStrategy::AllAnchors;
   if (targetAddr.size() != 6 || targetIp.isEmpty() || !lastSensors_.contains(targetIp) || !projectAllows(targetIp) ||
       tunnelOtaBusy(uuid) || tunnelConflictingKeys_.contains(uuid) ||
-      (!pairOnly && target.role != (advancing ? TunnelRole::AdvancingAnchor : TunnelRole::Robot)) ||
-      (advancing && target.confirmed && !target.canRelocate)) {
+      (!pairOnly && target.role != (advancing ? TunnelRole::AdvancingAnchor : TunnelRole::Robot))) {
     showStatus(QStringLiteral("设备离线、升级中或缺少可用的测距地址。"));
     missedBeforeRanging();
     return;
@@ -2589,6 +2639,7 @@ void AppWindow::measureTunnelTarget(const QString& uuid, bool advancing, const Q
         }
         if (supplement.rangesByGroup.contains(extra.group)) {
           report.rangesByGroup.insert(extra.group,supplement.rangesByGroup.value(extra.group));
+          report.originalByGroup.insert(extra.group,supplement.originalByGroup.value(extra.group));
           report.rangeTimeByGroup.insert(extra.group,supplement.rangeTimeByGroup.value(extra.group));
         }
       }
@@ -2639,7 +2690,7 @@ void AppWindow::measureTunnelTarget(const QString& uuid, bool advancing, const Q
         ++timedCount;
       }
       if (advancing) roundObservations.append(QJsonObject{{"station",key},{"round",round+1},
-          {"distance_m",distance},{"anchor_z_m",info.height},{"anchor_fixed_ms",info.fixedAtMs},
+          {"original",report.originalByGroup.value(pair.group)},{"distance_m",distance},{"anchor_z_m",info.height},{"anchor_fixed_ms",info.fixedAtMs},
           {"anchor_x_m",info.position.x()},{"anchor_y_m",info.position.y()}});
       used << key;
     }
@@ -2971,3 +3022,4 @@ void AppWindow::measureTunnelTarget(const QString& uuid, bool advancing, const Q
 #include "FusionStations.inc"
 #include "FusionOperations.inc"
 #include "TunnelNetworkDialog.inc"
+#include "RangeJointDialog.inc"

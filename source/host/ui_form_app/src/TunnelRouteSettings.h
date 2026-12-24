@@ -59,8 +59,44 @@ inline QString startKey(const Turn& t)
     return serial(t.left)<serial(t.right) ? t.left : t.right;
 }
 
+inline QString validateWidths(QVector<WidthStep>& steps)
+{
+    std::sort(steps.begin(),steps.end(),[](const WidthStep& a,const WidthStep& b){
+        return serial(a.start)<serial(b.start);
+    });
+    QString prev;
+    for(const auto& step:std::as_const(steps)) {
+        if(!isStationKey(step.start)) return QStringLiteral("请填写分段起始 UUID。");
+        if(prev==serial(step.start)) return QStringLiteral("起始站 %1 重复。").arg(prev);
+        prev=serial(step.start);
+        if(!(step.width>0 && step.width<=500 && step.tolerance>=0 && step.tolerance<step.width))
+            return QStringLiteral("%1 段宽度须在 0 到 500 m 之间且大于允许偏差。").arg(prev);
+    }
+    return {};
+}
+
+inline QJsonArray widthRecords(const QVector<WidthStep>& steps)
+{
+    QJsonArray records;
+    for(const auto& step:steps)
+        records.append(QJsonObject{{"start",step.start},{"width_m",step.width},{"tolerance_m",step.tolerance}});
+    return records;
+}
+
+inline QVector<WidthStep> readWidths(const QJsonArray& records)
+{
+    QVector<WidthStep> steps;
+    for(const auto& value:records) {
+        const auto item=value.toObject();
+        steps.append(WidthStep{item["start"].toString(),item["width_m"].toDouble(-1),item["tolerance_m"].toDouble(-1)});
+    }
+    return steps;
+}
+
 inline QString validate(Config& config)
 {
+    const auto widthIssue=validateWidths(config.widths);
+    if(!widthIssue.isEmpty()) return widthIssue;
     if (config.widthEnabled && !(std::isfinite(config.width) && config.width>0 &&
         config.tolerance>=0 && config.tolerance<config.width))
         return QStringLiteral("有效宽度须大于 0，允许偏差须非负且小于有效宽度。");
@@ -127,17 +163,13 @@ inline const QString configKey=QStringLiteral("route/config");
 
 } // namespace settings
 
-inline Config loadConfig(const QString& file)
+inline Config readConfig(const QJsonObject& root,Config legacy)
 {
-    if (file.isEmpty()) return {};
-    QSettings ini(file,QSettings::IniFormat);
-    Config legacy;
-    legacy.width=ini.value("Fusion/width",0).toDouble();
-    const auto root=QJsonDocument::fromJson(ini.value(settings::configKey).toByteArray()).object();
     if (root["version"].toInt()!=1 || !root["turns"].isArray() ||
         !root["detect"].isBool() || !root["pause"].isBool()) return legacy;
     Config cfg;
     cfg.previewPending=root["preview_pending"].toBool();
+    cfg.widths=settings::readWidths(root["width_steps"].toArray());
     cfg.widthEnabled=root["width_enabled"].toBool();
     cfg.lineEnabled=root["line_enabled"].toBool();
     cfg.width=root["width_m"].toDouble(legacy.width);
@@ -169,6 +201,15 @@ inline Config loadConfig(const QString& file)
     return settings::validate(cfg).isEmpty() ? cfg : Config{};
 }
 
+inline Config loadConfig(const QString& file)
+{
+    if(file.isEmpty())return {};
+    QSettings ini(file,QSettings::IniFormat);
+    Config legacy;
+    legacy.width=ini.value("Fusion/width",0).toDouble();
+    return readConfig(QJsonDocument::fromJson(ini.value(settings::configKey).toByteArray()).object(),legacy);
+}
+
 inline QByteArray configBytes(const Config& config)
 {
     Config cfg=config;
@@ -189,6 +230,7 @@ inline QByteArray configBytes(const Config& config)
                       {"preview_pending",cfg.previewPending},{"width_enabled",cfg.widthEnabled},{"line_enabled",cfg.lineEnabled},
                       {"width_m",cfg.width},{"width_tolerance_m",cfg.tolerance},
                       {"snap",cfg.snap},{"alert",cfg.alert},{"turns",turns}};
+    if(!cfg.widths.isEmpty()) root["width_steps"]=settings::widthRecords(cfg.widths);
     return QJsonDocument(root).toJson(QJsonDocument::Compact);
 }
 

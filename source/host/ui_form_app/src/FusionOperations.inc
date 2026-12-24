@@ -30,24 +30,26 @@ void AppWindow::installFusionOperations() {
   tunnelMapZoom_ = new TunnelMapZoom(tunnelPlot_, local);
   grid->addWidget(tunnelMapZoom_, 1, 0);
   grid->setRowStretch(0, 1);
-  // renderTunnelMap creates one text item per device. Preserve the key across zoom/pan replots.
+  // Keep the full device key independent of the visible suffix across zoom/pan replots.
   connect(tunnelPlot_, &QCustomPlot::afterLayout, this, [this] {
+    static const QRegularExpression deviceUuid(QStringLiteral("^DSS-UWB-[BD]-[0-9]{6}$"));
     const auto bounds = tunnelPlot_->axisRect()->rect();
     for (int i = 0; i < tunnelPlot_->itemCount(); ++i) {
       auto* label = qobject_cast<QCPItemText*>(tunnelPlot_->item(i));
       if (!label) continue;
-      const auto key = label->text().section('\n', 0, 0);
+      const auto key = label->property("deviceKey").toString();
       const auto device = tunnelDevices_.constFind(key);
       if (device == tunnelDevices_.cend()) continue;
       const auto pos = label->position->coords();
       const auto state = fusionDeviceState(tunnelConflictingKeys_.contains(key), tunnelOnlineIps_.contains(key));
       const auto detail = QStringLiteral("X %1  Y %2  Z %3 m · %4")
           .arg(pos.x(), 0, 'f', 2).arg(pos.y(), 0, 'f', 2).arg(device->height, 0, 'f', 2).arg(state);
-      label->setText(key + '\n' + detail);
+      const auto title = deviceUuid.match(key).hasMatch() ? key.right(6) : key;
+      label->setText(title + '\n' + detail);
       const QFontMetrics metrics(label->font());
       const auto pixel = label->position->pixelPosition();
       const int margin = tunnelMapLayers_==CurrentMap ? 8 : 14;
-      const bool left = pixel.x() + std::max(metrics.horizontalAdvance(key), metrics.horizontalAdvance(detail)) + margin > bounds.right();
+      const bool left = pixel.x() + std::max(metrics.horizontalAdvance(title), metrics.horizontalAdvance(detail)) + margin > bounds.right();
       const bool below = pixel.y() - 2 * metrics.lineSpacing() - 6 < bounds.top();
       label->setTextAlignment(Qt::AlignLeft | Qt::AlignVCenter);
       label->setPositionAlignment((left ? Qt::AlignRight : Qt::AlignLeft) | (below ? Qt::AlignTop : Qt::AlignBottom));
@@ -215,7 +217,7 @@ void AppWindow::installFusionOperations() {
     for (int i=0;i<tunnelPlot_->itemCount();++i) {
       auto* text=qobject_cast<QCPItemText*>(tunnelPlot_->item(i));
       if (text && QLineF(text->position->pixelPosition(),e->position()).length()<=10)
-        hits<<text->text().section('\n',0,0);
+        hits<<text->property("deviceKey").toString();
       auto* link=qobject_cast<QCPItemLine*>(tunnelPlot_->item(i));
       if (link && link->property("comparisonStation").isValid() &&
           QLineF(link->start->pixelPosition(),e->position()).length()<=10)
@@ -289,8 +291,8 @@ void AppWindow::installFusionOperations() {
     showFusionLocalMap(); renderTunnelMap(true);
   });
   connect(this,&AppWindow::workspaceChanged,imuOnly,[imuOnly]{imuOnly->setChecked(false);});
-  menu->addAction(tr("选择基站定义直线…"), this, &AppWindow::configureTunnelSection);
-  menu->addAction(tr("进入弯段（暂停直线约束）"), this, [this] {
+  auto* defineLine=menu->addAction(tr("选择基站定义直线…"), this, &AppWindow::configureTunnelSection);
+  auto* enterBend=menu->addAction(tr("进入弯段（暂停直线约束）"), this, [this] {
     if (tunnelMeasuring_) { QMessageBox::information(this,tr("路段"),tr("请等待当前测距完成。")); return; }
     setTunnelSection("bend", tunnelRouteState().current.heading, {}, {});
   });
@@ -360,7 +362,7 @@ void AppWindow::installFusionOperations() {
   compareRow->addStretch();
   auto* clearMap = new QPushButton(tr("清空定位图"));
   clearMap->setObjectName("clearTunnelMap");
-  clearMap->setToolTip(tr("清空当前图上的点和轨迹，保留工程坐标。可在「更多」中恢复定位点。"));
+  clearMap->setToolTip(tr("保留初始基站及其地图点，删除其余定位结果、测距与轨迹。"));
   compareRow->addWidget(clearMap);
   ops->addLayout(compareRow);
   connect(compare,&QComboBox::currentIndexChanged,this,[this,compare,closeDetails]{
@@ -371,16 +373,63 @@ void AppWindow::installFusionOperations() {
   });
   connect(this,&AppWindow::workspaceChanged,compare,[compare]{compare->setCurrentIndex(0);});
   const auto setMapCleared = [this, compare, closeDetails](bool clear) {
+    if (clear) {
+      const auto busy=[this] {
+        return projectBusy() || remeasureDialog_ || uwbWaitLoop_ ||
+            std::any_of(navigation_.cbegin(),navigation_.cend(),[](const auto& nav){return nav.active();});
+      };
+      if (busy()) {
+        QMessageBox::information(this,tr("清空定位图"),tr("请停止实时定位并等待当前任务结束。"));
+        return;
+      }
+      const auto epoch=projectEpoch_;
+      if (QMessageBox::question(this,tr("清空定位图"),
+          tr("保留初始基站坐标和地图点。删除其他设备的定位结果、测距、轨迹和历史对比，无法撤销。\n设备分工、安装高度、隧道配置和标定不变。确定清空？"),
+          QMessageBox::Yes|QMessageBox::No,QMessageBox::No)!=QMessageBox::Yes ||
+          projectEpoch_!=epoch || busy()) return;
+      const auto previous=tunnelDevices_;
+      for (auto& device:tunnelDevices_) {
+        if (device.role==TunnelRole::InitialAnchor) continue;
+        device.confirmed=false;
+        device.position={};
+        device.fixedAtMs=0;
+        device.references.clear();
+        device.survey={};
+        device.liveSurvey={};
+        device.optimizationBatch.clear();
+        device.history={};
+        device.remeasured={};
+        device.canRelocate=false;
+      }
+      if (!saveTunnelDevices()) {
+        tunnelDevices_=previous;
+        QMessageBox::warning(this,tr("清空定位图"),tr("保存失败，已保留原定位结果。"));
+        return;
+      }
+      tunnelFixes_.clear();
+      networkStatus_.clear();
+      tunnelMeasureMessages_.clear();
+      tunnelMapRangeStatus_->clear();
+      tunnelRangeStage_.clear();
+      navigation_.clear();
+      robotImu_.clear();
+      uwbPendingResults_.clear();
+      clearUwbViewRuntimeBuffers();
+      if (uwbView_) {
+        uwbView_->beginNewMeasurementSession(workRoot().toStdString());
+        uwbView_->setProperty("stationSignature",QVariant());
+      }
+      tunnelStatus_->setText(tr("已清空其他定位和测距，保留初始基站。"));
+      emit tunnelSectionChanged();
+      refreshTunnelDevices();
+    }
     closeDetails();
     if (auto* pulse = tunnelMapPage_->findChild<QTimer*>("fusionMapPulse")) pulse->stop();
     tunnelMapPage_->setProperty("flashTicks", 0);
     tunnelMapPage_->setProperty("fusionFlashUuid", QVariant());
     for (auto it = tunnelDevices_.begin(); it != tunnelDevices_.end(); ++it) {
-      it->hiddenOnMap = clear && (it->confirmed || tunnelFixes_.contains(it.key()));
-      if (!clear) it->skippedInLastBatch = false;
-    }
-    if (clear) {
-      for (auto& fix : tunnelFixes_) fix.history.clear();
+      it->hiddenOnMap = false;
+      it->skippedInLastBatch = false;
     }
     tunnelMapFitted_ = false;
     if (compare->currentIndex() != 0) {
@@ -389,11 +438,16 @@ void AppWindow::installFusionOperations() {
       showFusionLocalMap();
       renderTunnelMap(true);
     }
+    syncFusionMap();
     projectLog(clear ? tr("清空定位图") : tr("显示全部定位点"));
   };
   connect(clearMap, &QPushButton::clicked, this, [setMapCleared] { setMapCleared(true); });
   auto* restoreMap = menu->addAction(tr("显示全部定位点"), this, [setMapCleared] { setMapCleared(false); });
-  auto refreshSection = [this,sectionLabel,manageTurns] {
+  auto refreshSection = [this,sectionLabel,manageTurns,defineLine,enterBend] {
+    const bool auxiliary=!tunnel_forced::load(workSettings()).enabled;
+    manageTurns->setEnabled(auxiliary);
+    defineLine->setEnabled(auxiliary);
+    enterBend->setEnabled(auxiliary);
     sectionLabel->setText(tunnelRouteSummary());
     const auto config=tunnel_route::loadConfig(workSettings());
     const auto enabled=std::count_if(config.turns.cbegin(),config.turns.cend(),

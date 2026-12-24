@@ -18,6 +18,28 @@ tunnel_geometry::Section entrance() {
     s.walls[1]={{2,0},{0,1},{id(2),id(3)},true,false};
     return s;
 }
+void testWidthSteps(){
+    Config cfg;
+    cfg.widthEnabled=true;
+    cfg.width=4;cfg.tolerance=0.2;
+    cfg.widths={{id(11),3.6,0.1},{id(13),4.5,0.3}};
+    Samples points;
+    points[id(1)]={{-2,0},Left,true};
+    points[id(2)]={{2,0},Right,true};
+    points[id(3)]={{2,6},Right,true};
+    points[id(4)]={{-2,6},Left,true};
+    for(int n=10;n<=13;++n)points[id(n)]={{-2,double(n-9)},Left};
+    const auto result=analyze(cfg,entrance(),points);
+    for(int n=10;n<=13;++n){
+        const auto band=result.value(id(n)).band;
+        const double expected=n==10?4:n==13?4.5:3.6;
+        const double tol=n==10?0.2:n==13?0.3:0.1;
+        check(band.weight>0 && std::abs(band.lower-expected+tol)<1e-8 &&
+              std::abs(band.upper-expected-tol)<1e-8,"width-only inclusive boundary");
+    }
+    cfg.widthEnabled=false;
+    check(analyze(cfg,entrance(),points)[id(11)].band.weight==0,"disabled step");
+}
 void testDetection() {
     Config cfg;
     Samples stations;
@@ -241,6 +263,7 @@ void testGentleCurve() {
 }
 } // namespace
 int main() {
+    testWidthSteps();
     testDetection();
     testThresholdsAndManualBoundary();
     testEntrance();

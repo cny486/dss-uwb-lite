@@ -7,7 +7,7 @@
 #include <vector>
 
 namespace distance_profile {
-constexpr int minRounds = 1, defaultRounds = 5, maxRounds = 10;
+constexpr int minRounds = 1, defaultRounds = 10, maxRounds = 10;
 constexpr int legacyMaxRounds = 30;
 inline int requiredRounds(int planned) { return std::min(planned,3); }
 inline bool validBatch(double planned, std::size_t received) {

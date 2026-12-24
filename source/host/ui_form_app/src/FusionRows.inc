@@ -1,4 +1,37 @@
-#include "FusionCurve.inc"
+#include "RangePanel.h"
+namespace { struct CurveKnot {double reference,raw,offset;QString source;}; }
+
+bool AppWindow::setRangeModel(int channel,const QString& encoded){
+    const auto epoch=projectEpoch_;
+    if(!projectRoot_.isEmpty() && (!sock_ || sock_->state()!=QAbstractSocket::ConnectedState)){
+        auto snapshot=readWorkspaceJson(workRoot()+"/config/calibration.json");
+        const auto hash=QCryptographicHash::hash(QJsonDocument(snapshot).toJson(QJsonDocument::Compact),QCryptographicHash::Sha256).toHex();
+        if(hash!=QSettings(workSettings(),QSettings::IniFormat).value("snapshotVersion").toByteArray() ||
+           snapshot["entries"].toArray()!=appliedCalibration_)return false;
+        auto rows=appliedCalibration_;bool found=false;
+        for(int i=0;i<rows.size();++i){
+            auto row=rows.at(i).toObject();
+            if(row["channel"].toInt()!=channel)continue;
+            row["range_model"]=encoded;rows[i]=row;found=true;
+        }
+        snapshot["entries"]=rows;
+        if(!found || !storeCalibrationSnapshot(this,workRoot(),snapshot))return false;
+        appliedCalibration_=rows;return true;
+    }
+    if(!projectReady_)return false;
+    if(!calibrationRequest("apply_distance_profile",{{"channel",channel},{"replace",false},{"pairs",QJsonArray{}},{"range_model",encoded}})){
+        if(fusionReply_.isEmpty())projectReady_=false;
+        return false;
+    }
+    auto r=fusionReply_["result"].toObject(),snapshot=r["snapshot"].toObject();
+    if(projectEpoch_!=epoch || r["scope_epoch"].toString()!=epoch || !snapshot["entries"].isArray()) return false;
+    bool match=false;
+    for(auto v:snapshot["entries"].toArray()) if(v.toObject()["channel"].toInt()==channel && v.toObject()["range_model"].toString()==encoded)match=true;
+    if(!match){projectReady_=false;return false;}
+    if(!projectRoot_.isEmpty() && !storeCalibrationSnapshot(this,workRoot(),snapshot)){projectReady_=false;return false;}
+    appliedCalibration_=snapshot["entries"].toArray();
+    return true;
+}
 
 namespace {
 struct CalibrationPair {
@@ -43,7 +76,7 @@ void AppWindow::installDistanceRows(QWidget* page) {
   auto* retry=button(tr("重试失败项"));
   auto* manual=button(tr("手动补充标定…"));
   bar->addStretch();
-  auto* curve=button(tr("查看补偿曲线…"));
+  auto* curve=button(tr("补偿曲线与拟合设置…"));
   auto* save=button(tr("保存并应用"));
   auto* summary=new QLabel;
   auto* progress=new QProgressBar;
@@ -173,6 +206,7 @@ void AppWindow::installDistanceRows(QWidget* page) {
     const int rounds=configuredCalibrationRounds();
     const auto epoch=projectEpoch_;
     bool stopped=false;
+    QString offsetError;
     {
       QScopedValueRollback<bool> busy(fusionRowsRunning_,true);
       update();
@@ -191,11 +225,21 @@ void AppWindow::installDistanceRows(QWidget* page) {
         table->scrollToItem(table->item(index,0));
         status->setText(tr("第 %1/%2 组 · %3 ↔ %4").arg(done+1).arg(indices.size()).arg(r.a,r.b));
         const bool ok=measureFusionPair(r.a,r.b,rounds,r.samples,r.detail,stopped);
-        r.failed=!ok;
         if(ok) {
           std::vector<double> raw;
           for(const auto& sample:r.samples) raw.push_back(sample.toDouble());
-          r.measured=distance_profile::trimmedMean(raw);
+          const double measured=distance_profile::trimmedMean(raw);
+          const double offset=r.mm/1000.0-measured;
+          // Allow roundoff at exactly one metre after averaging the samples.
+          if(std::abs(offset)>1.0 && !qFuzzyCompare(std::abs(offset),1.0)) {
+            offsetError=tr("基站 %1 ↔ %2 的补偿值为 %3 米，绝对值超过 1 米，已停止标定。\n请检查初始基站编号和坐标是否与现场对应。")
+              .arg(r.a.right(6),r.b.right(6),QString::number(offset,'g',10));
+            r.detail=offsetError;
+            stopped=true;
+          } else r.measured=measured;
+        }
+        r.failed=!ok || !offsetError.isEmpty();
+        if(!r.failed) {
           r.state=tr("成功");
           batch->dirty=true;
           // A retry after applying a partial batch only patches the affected distances.
@@ -205,7 +249,8 @@ void AppWindow::installDistanceRows(QWidget* page) {
             if(!partial) batch->automatic=true;
             else for(auto& prior:batch->rows) if(prior.mm==r.mm && prior.applied) prior.applied=false;
           }
-        } else r.state=stopped?tr("已停止"):tr("失败");
+        } else if(!offsetError.isEmpty()) r.state=tr("补偿超限");
+        else r.state=stopped?tr("已停止"):tr("失败");
         appendUwbLog(r.a+" ↔ "+r.b+" · "+r.detail,true);
         renderRow(index);
         progress->setValue(++done);
@@ -218,6 +263,11 @@ void AppWindow::installDistanceRows(QWidget* page) {
       progress->hide();
     }
     update();
+    if(!offsetError.isEmpty()) {
+      status->setText(offsetError);
+      QMessageBox::critical(this,tr("标定补偿超限"),offsetError);
+      return;
+    }
     status->setText(stopped?tr("已停止，可重试未完成项。原补偿未改变。"):
       tr("采集结束。悬停状态栏查看详情，确认曲线后点击「保存并应用」。"));
   };
@@ -297,8 +347,47 @@ void AppWindow::installDistanceRows(QWidget* page) {
     }
     return points.values();
   };
+  auto choice=std::make_shared<QPair<QString,distance_profile::Model>>();
+  const auto options=[=,this](bool prompt,distance_profile::Model& model){
+    const auto epoch=projectEpoch_;
+    const auto ch=fusionChannel_;
+    distance_profile::Knots points;
+    QString signature=epoch+"-"+QString::number(ch);
+    bool legacy=false;
+    for(auto k:knots()){
+      points[k.raw]=k.offset;
+      legacy|=k.source==tr("旧版");
+      signature+=":"+QString::number(k.raw,'g',17)+","+QString::number(k.offset,'g',17);
+    }
+    auto applied=range_panel::fromEntries(appliedCalibration_,ch);
+    signature+=QString::fromStdString(applied.encode());
+    if(choice->first==signature) model=choice->second;
+    else {
+      model=applied;
+      if(batch->dirty){
+        bool existing=false;
+        for(auto e:appliedCalibration_) if(e.toObject()["channel"].toInt()==ch)existing=true;
+        if(!existing && points.size()>1){model.mode=1;model.varyA=model.varyB=true;}
+        if(!model.fit(points)){
+          if(existing && model.mode){status->setText(tr("当前数据不足以拟合，请补充不同距离的标定点。"));return false;}
+          model={};
+        }
+      }
+    }
+    if(prompt && !range_panel::configure(page,points,model))return false;
+    if(epoch!=projectEpoch_ || ch!=fusionChannel_ || projectBusy()) return false;
+    if(legacy && model.mode){status->setText(tr("旧版点没有原始测距，请重新自动标定后拟合。"));return false;}
+    *choice={signature,model};
+    return true;
+  };
   connect(curve,&QPushButton::clicked,page,[=,this]{
-    showCalibrationCurve(this,fusionChannel_,knots(),batch->dirty);
+    distance_profile::Model model;
+    if(!options(true,model))return;
+    if(batch->dirty){status->setText(range_panel::formula(model)+tr(" · 点击保存并应用"));return;}
+    if(model.encode()==range_panel::fromEntries(appliedCalibration_,fusionChannel_).encode())return;
+    if(QMessageBox::question(page,tr("补偿设置"),tr("将新曲线应用于当前通道？已有定位坐标保留，建议随后整网重算。"))!=QMessageBox::Yes)return;
+    QScopedValueRollback<bool> guard(fusionRowsRunning_,true);
+    status->setText(setRangeModel(fusionChannel_,QString::fromStdString(model.encode()))?tr("已应用 · ")+range_panel::formula(model):tr("未确认应用，请检查工程连接和标定快照。"));
   });
   connect(save,&QPushButton::clicked,page,[=,this]{
     rebuild(false);
@@ -317,7 +406,9 @@ void AppWindow::installDistanceRows(QWidget* page) {
       seen.insert(k.raw);
     }
     const auto epoch=projectEpoch_;
-    const auto prompt=(batch->automatic?tr("将替换通道 %1 的整条曲线，包括旧的手动补点。"):
+    distance_profile::Model model;
+    if(!options(false,model))return;
+    const auto prompt=range_panel::formula(model)+(model.extend?tr(" · 继续外推\n"):tr(" · 最近端点补偿\n"))+(batch->automatic?tr("将替换通道 %1 的整条曲线，包括旧的手动补点。"):
         tr("将补充通道 %1 的曲线，同一参考间距的旧值会被替换。")).arg(fusionChannel_)
         +tr("\n本次 %1 组成功，%2 组未完成，汇总为 %3 个距离点。确认保存并应用？").arg(pairs.size()).arg(incomplete).arg(groups.size());
     if(QMessageBox::question(this,tr("应用标定"),prompt,QMessageBox::Yes|QMessageBox::No,QMessageBox::No)!=QMessageBox::Yes) return;
@@ -330,7 +421,7 @@ void AppWindow::installDistanceRows(QWidget* page) {
       wait.setCancelButton(nullptr);
       wait.setWindowModality(Qt::ApplicationModal);
       wait.show();
-      const bool ok=calibrationRequest("apply_distance_profile",{{"channel",fusionChannel_},{"replace",batch->automatic},{"pairs",pairs}});
+      const bool ok=calibrationRequest("apply_distance_profile",{{"channel",fusionChannel_},{"replace",batch->automatic},{"pairs",pairs},{"range_model",QString::fromStdString(model.encode())}});
       const auto result=fusionReply_["result"].toObject();
       const auto snapshot=result["snapshot"].toObject();
       if(!ok || projectEpoch_!=epoch || result["scope_epoch"].toString()!=epoch ||

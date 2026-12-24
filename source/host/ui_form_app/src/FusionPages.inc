@@ -1,3 +1,4 @@
+#include "TunnelForced.h"
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QScroller>
@@ -128,7 +129,8 @@ void AppWindow::installFusionPages() {
   connect(defaults,&QPushButton::clicked,constraints,[=]{
     rounds->setValue(tunnel_rounds::defaultCount);
     calibrationRounds->setValue(distance_profile::defaultRounds);
-    emit constraintDraftChanged(false,false,0,0,0.5);residual->setValue(0.5);repeat->setValue(0.75);interval->setValue(1000);
+    if(!tunnel_forced::load(workSettings()).enabled) emit constraintDraftChanged(false,false,0,0,0.5,{});
+    residual->setValue(0.5);repeat->setValue(0.75);interval->setValue(1000);
     samples->setCurrentText("3");failures->setValue(5);stall->setValue(100);
   });
   connect(apply,&QPushButton::clicked,constraints,[=,this]{

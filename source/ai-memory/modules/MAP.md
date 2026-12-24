@@ -1,5 +1,9 @@
 # 实时定位图
 
+## MAP-002 · 点位编号
+
+[TunnelPages.cpp](../../host/ui_form_app/src/TunnelPages.cpp) 的 renderTunnelMap 在每个文字项的 deviceKey 属性保留完整标识。[FusionOperations.inc](../../host/ui_form_app/src/FusionOperations.inc) 重绘及点选均读此属性，只有图上首行和宽度计算对 DSS-UWB-B、DSS-UWB-D 两类六位编号使用后缀。其他标识原样显示。
+
 ## MAP-001 · 平板缩放
 
 - [FusionOperations.inc](../../host/ui_form_app/src/FusionOperations.inc) 的 installFusionOperations 把控件放在实时平面图下方，测距状态和 IMU 按钮仍在绘图区，扫码状态在下方。历史图、实验图与三维图不共用这个控件。

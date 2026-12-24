@@ -58,7 +58,7 @@ void AppWindow::installFusionStations(QVBoxLayout* layout)
     if(d.role==TunnelRole::Robot && tunnelTrackedRobots_.contains(key))return;
     if(blocked() || tunnelConflictingKeys_.contains(key) || tunnelDuplicateUuidKeys_.contains(key) || tunnelOtaBusy(key))return;
     if(d.role==TunnelRole::Robot){if(!tunnelMeasuring_&&!uwbAutoSessionActive_)locateTunnelDevice(key);return;}
-    if(d.role!=TunnelRole::AdvancingAnchor || (d.confirmed && !d.canRelocate) || tunnelFixes_.value(key).updatedMs!=candidate)return;
+    if(d.role!=TunnelRole::AdvancingAnchor || tunnelFixes_.value(key).updatedMs!=candidate)return;
     if(robotBusy()) {pending->key=key;pending->ip=ip;pending->height=z;pending->candidate=candidate;return;}
     if(tunnelMeasuring_||uwbAutoSessionActive_)return;
     pending->running=true;
@@ -120,7 +120,7 @@ void AppWindow::installFusionStations(QVBoxLayout* layout)
       const auto fix=tunnelFixes_.value(key);
       const bool robot=d.role==TunnelRole::Robot,initial=d.role==TunnelRole::InitialAnchor;
       const bool tracking=robot&&tunnelTrackedRobots_.contains(key);
-      const bool candidate=d.role==TunnelRole::AdvancingAnchor&&(!d.confirmed||d.canRelocate)&&fix.updatedMs;
+      const bool candidate=d.role==TunnelRole::AdvancingAnchor&&fix.updatedMs;
       const auto uuid=normalizeUuid6(ip_uuid_suffix_.value(ip));
       QString reason;
       if(tunnelOtaBusy(key))reason=tr("升级中");
@@ -129,7 +129,7 @@ void AppWindow::installFusionStations(QVBoxLayout* layout)
       else if(tunnelConflictingKeys_.contains(key)||tunnelDuplicateUuidKeys_.contains(key))reason=tr("地址冲突");
       else if(d.role==TunnelRole::Unknown)reason=tr("未识别 UUID");
       else if(initial)reason=d.confirmed?tr("已录入坐标"):tr("待录入坐标");
-      else if(d.confirmed && !d.canRelocate)reason=tr("已确认坐标");
+
       QString status=reason;
       const auto message=tunnelMeasureMessages_.value(key);
       if(!key.isEmpty()&&pending->key==key)status=tr("等待当前测距结束");
@@ -138,7 +138,7 @@ void AppWindow::installFusionStations(QVBoxLayout* layout)
         if(candidate)status=tr("待确认 · ")+fix.wallNote;
         else if(tracking)status=fix.updatedMs&&QDateTime::currentMSecsSinceEpoch()-fix.updatedMs>positionLifetimeMs?tr("位置过期"):tr("实时定位中");
         else if(!message.isEmpty())status=message.section('\n',0,0);
-        else status=tr("等待定位");
+        else status=d.confirmed?tr("已确认坐标"):tr("等待定位");
       }
       const QString role=robot?tr("机器狗"):initial?tr("初始基站"):d.role==TunnelRole::AdvancingAnchor?tr("推进基站"):tr("未分工");
       table->item(row,0)->setText(uuid.isEmpty()?ip:uuid);
@@ -153,7 +153,7 @@ void AppWindow::installFusionStations(QVBoxLayout* layout)
       const bool ready=reason.isEmpty()&&!blocked()&&!pending->running&&pending->key.isEmpty();
       const bool idle=!tunnelMeasuring_&&!uwbAutoSessionActive_;
       realtime->setEnabled(tracking || (ready && (idle || robotBusy())));
-      action->setText(robot?tr("单次定位"):candidate?tr("确认坐标"):d.canRelocate?tr("重新定位"):tr("开始定位"));
+      action->setText(robot?tr("单次定位"):candidate?tr("确认坐标"):d.confirmed?tr("重新定位"):tr("开始定位"));
       action->setEnabled(!tracking && ready && (idle || (!robot&&robotBusy())));
       const auto network=networkStatus_.value(key);
       if (reason.isEmpty() || initial || d.confirmed) status=network.label(status);

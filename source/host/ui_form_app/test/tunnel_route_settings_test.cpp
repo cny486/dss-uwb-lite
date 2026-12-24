@@ -159,6 +159,42 @@ int main(int argc,char** argv)
     QApplication app(argc,argv);
     QTimer::singleShot(10000,[]{check(false,"editor timeout");});
     settingsTest();
+    QVector<WidthStep> steps;
+    QTimer::singleShot(0,[]{
+        auto* add=find<QPushButton>("addWidthStep");
+        auto* rows=find<QTableWidget>("widthSteps");
+        add->click();
+        static_cast<QComboBox*>(rows->cellWidget(0,0))->setEditText("718");
+        static_cast<QDoubleSpinBox*>(rows->cellWidget(0,1))->setValue(3.2);
+        add->click();
+        auto* start=static_cast<QComboBox*>(rows->cellWidget(1,0));
+        start->setEditText("718");
+        accept();
+        check(!find<QLabel>("routeError")->text().isEmpty(),"duplicate start rejected");
+        start->setEditText("714");
+        auto* width=static_cast<QDoubleSpinBox*>(rows->cellWidget(1,1));
+        width->setValue(0.1);
+        accept();
+        check(!find<QLabel>("routeError")->text().isEmpty(),"invalid band rejected");
+        width->setValue(2.3);
+        accept();
+    });
+    check(editor::editWidths(nullptr,{a,b,c},1.5,0.2,steps),"edit width steps");
+    QTemporaryDir tmp;
+    auto path=tmp.filePath("steps.ini");
+    Config staged;
+    staged.widthEnabled=true;
+    staged.width=1.5;staged.tolerance=0.2;staged.widths=steps;
+    check(saveConfig(path,staged),"save width steps");
+    const auto read=loadConfig(path);
+    check(read.widthFor(a).width==1.5 && read.widthFor(b).width==2.3 &&
+          read.widthFor("000717").width==2.3 && read.widthFor(c).width==3.2,"sorted steps persist");
+    QTimer::singleShot(0,[]{
+        auto* rows=find<QTableWidget>("widthSteps");
+        static_cast<QPushButton*>(rows->cellWidget(0,3))->click();
+        QApplication::activeModalWidget()->close();
+    });
+    check(!editor::editWidths(nullptr,{},1.5,0.2,steps) && steps.size()==2,"cancel preserves steps");
     editorTest();
     std::puts("Tunnel route settings and editor tests passed.");
     return 0;

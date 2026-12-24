@@ -14,12 +14,27 @@ struct Turn {
     std::optional<QPointF> centre;
     std::optional<double> angle, radius;
 };
+struct WidthStep {
+    QString start;
+    double width=0, tolerance=0;
+};
 struct Config {
     bool detect=true, pause=true;
     double snap=0.5, alert=1.0;
     QVector<Turn> turns;
     bool widthEnabled=false, lineEnabled=false, previewPending=false;
     double width=0, tolerance=0;
+    QVector<WidthStep> widths;
+    // Width boundaries are independent of turn detection and include the start station.
+    WidthStep widthFor(const QString& key) const {
+        WidthStep active{{},width,tolerance};
+        const auto serial=key.right(6).toUpper();
+        for(const auto& step:widths) {
+            if(step.start.right(6).toUpper()>serial) break;
+            active=step;
+        }
+        return active;
+    }
     QString modeName() const {
         if (widthEnabled) return lineEnabled ? QStringLiteral("宽度约束 + 直线约束") : QStringLiteral("宽度约束");
         return lineEnabled ? QStringLiteral("直线约束") : QStringLiteral("自由定位");

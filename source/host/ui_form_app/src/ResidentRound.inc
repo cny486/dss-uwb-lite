@@ -41,6 +41,26 @@ bool AppWindow::measureResidentPair(const UwbDeviceEntry& master, const UwbDevic
          d["ip"].toString()!=master.ip||d["target_ip"].toString()!=station.ip||
          d["session_id"].toString()!=sessions.value(master.ip)||d["target_session"].toString()!=sessions.value(station.ip))return false;
       meters=calibration?raw:value;received=when;
+      residentObservation_={{"token",token},{"channel",channel},{"raw_m",raw},{"offset_m",value-raw},
+          {"sender",tunnelKeyForIp(master.ip)},{"receiver",tunnelKeyForIp(station.ip)},
+          {"time_ms",d["backend_event_ms"]},{"calibration_version",property("workspaceCalibrationVersion").toString()},
+          {"project",projectId_},{"epoch",epoch},{"corrected_m",value}};
+      for(const auto item:appliedCalibration_){
+        const auto p=item.toObject();
+        if(p["channel"].toInt()==channel){
+          residentObservation_["range_model"]=p["range_model"].toString();
+          residentObservation_["outside"]=false;
+          double low=1e9,high=0;
+          for(const auto knot:appliedCalibration_){
+            const auto k=knot.toObject();
+            if(k["channel"].toInt()!=channel) continue;
+            auto x=k["query_meters"].toDouble(k["actual_meters"].toDouble());
+            low=std::min(low,x); high=std::max(high,x);
+          }
+          residentObservation_["outside"]=raw<low || raw>high;
+          break;
+        }
+      }
     }else if(status<6||status>10)return false;
     code=status;loop.quit();return code==4;
   };

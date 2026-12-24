@@ -1,5 +1,5 @@
 #pragma once
-#include "TunnelForced.h"
+#include "TunnelInference.h"
 #include <QWidget>
 #include <QPainter>
 #include <QPainterPath>
@@ -9,6 +9,7 @@ namespace tunnel_forced {
 class Preview final : public QWidget {
 public:
     Config model;
+    Sites measured;
     int activeSegment=1;
     QString error;
     Preview() { setMinimumSize(320,280); setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Expanding); }
@@ -23,7 +24,7 @@ public:
         for(int i=0;i<model.turns.size() && i<activeSegment-1;++i)
             if(model.turns[i].nextWidth>0)currentWidth=model.turns[i].nextWidth;
         p.drawText(QRect(10,10,width()-28,30),Qt::AlignRight|Qt::AlignVCenter,
-                   tr("第 %1 / %2 段   ·   宽 %3 m").arg(activeSegment).arg(model.turns.size()+1).arg(currentWidth));
+                   activeSegment==0 ? tr("共 %1 段").arg(model.turns.size()+1) : tr("第 %1 / %2 段   ·   宽 %3 m").arg(activeSegment).arg(model.turns.size()+1).arg(currentWidth));
         if(!error.isEmpty()) {p.drawText(rect().adjusted(24,50,-24,-36),Qt::AlignCenter|Qt::TextWordWrap,error);return;}
         const QRectF area(0,55,width(),height()-140);
         p.setPen(QColor("#dce8f1"));
@@ -74,8 +75,54 @@ public:
             }
             mid=end;u=std::cos(a)*u+std::sin(a)*n;n={-u.y(),u.x()};w=next;
         }
+        // Use real chainages when every bend has an observed control.
+        bool overlay=!measured.isEmpty() && measured.contains(model.start) && measured.contains(model.forward);
+        for(const auto& t:model.turns)overlay=overlay && measured.contains(t.first);
+        QMap<QString,QPointF> original;
+        if(overlay){
+            const auto screen=[](QPointF pt){return QPointF(pt.x(),-pt.y());};
+            const auto base=measured[model.start].point;
+            const auto d=measured[model.forward].point-base;
+            const auto unit=d/std::hypot(d.x(),d.y());
+            Corridor line{base-model.sides.value(model.start)*model.width*right(unit),unit,model.width};
+            edge[0].clear();edge[1].clear();dots.clear();arrows.clear();
+            for(int b=0;b<2;++b)edge[b]<<screen(line.at(b,0));
+            for(auto it=measured.begin();it!=measured.end();++it){
+                if(it->initial)dots.append({screen(it->point),QPointF(0,-1),it.key(),ink});
+                else original[it.key()]=screen(it->point);
+            }
+            for(int j=0;j<=model.turns.size();++j){
+                const bool bend=j<model.turns.size();
+                const auto t=bend?model.turns[j]:Corner{};
+                const double next=t.nextWidth>0?t.nextWidth:line.w;
+                const double a=qDegreesToRadians(t.degrees);
+                const double shift=bend?cornerOffset(line.w,next,a):0;
+                double x=bend?line.along(measured[t.first].point)+model.sides.value(t.first)*shift:
+                    std::max(line.lo[0],line.lo[1])+line.w;
+                for(auto i=measured.begin();i!=measured.end();++i){
+                    const auto id=i.key();
+                    const int b=model.sides.value(id,-1);
+                    if(i->initial){
+                        if(!j && !bend)x=std::max(x,line.along(i->point));
+                        continue;
+                    }
+                    if(segmentOf(model,id)!=j+1 || b<0 || b>1)continue;
+                    double s=std::max(line.lo[b],line.along(i->point));
+                    if(bend)s=corners.contains(id)?x-b*shift:std::min(s,x-b*shift);
+                    else x=std::max(x,s);
+                    dots.append({screen(line.at(b,s)),screen((2*b-1)*right(line.u)),id,corners.contains(id)?amber:(b?teal:blue)});
+                }
+                for(int b=0;b<2;++b)edge[b]<<screen(line.at(b,x-b*shift));
+                const auto mid=(edge[0][j]+edge[1][j]+edge[0][j+1]+edge[1][j+1])/4;
+                arrows.append({mid,screen(line.u)});
+                if(bend)line=line.turn(x,a,next);
+            }
+        }
         QPolygonF poly(edge[0]);for(auto it=edge[1].crbegin();it!=edge[1].crend();++it)poly<<*it;
-        const auto box=poly.boundingRect();
+        QPolygonF bounds=poly;
+        for(auto point:original)bounds<<point;
+        for(auto dot:dots)bounds<<dot.pt;
+        const auto box=bounds.boundingRect();
         const double scale=std::min((area.width()-136)/box.width(),(area.height()-84)/box.height());
         auto map=[&](QPointF pt){return area.center()+(pt-box.center())*scale;};
         for(auto& v:poly)v=map(v);
@@ -83,8 +130,8 @@ public:
         for(int b=0;b<2;++b){
             for(int i=1;i<edge[b].size();++i){
                 QColor stroke=b?teal:blue;
-                if(i!=activeSegment)stroke.setAlpha(110);
-                p.setPen(QPen(stroke,i==activeSegment?4:2));
+                if(activeSegment && i!=activeSegment)stroke.setAlpha(110);
+                p.setPen(QPen(stroke,!activeSegment || i==activeSegment?4:2));
                 p.drawLine(map(edge[b][i-1]),map(edge[b][i]));
             }
         }
@@ -93,6 +140,18 @@ public:
             p.setPen(QPen(QColor("#7392ad"),1.3,Qt::DashLine));p.drawLine(center(i),center(i+1));
             auto [pt,d]=arrows[i];const auto v=map(pt);QPointF normal(-d.y(),d.x());
             p.setBrush(ink);p.setPen(Qt::NoPen);p.drawPolygon(QPolygonF{v+d*8,v-d*6+normal*5,v-d*6-normal*5});
+        }
+        if(overlay){
+            p.setPen(QPen(QColor("#75869a"),1.4,Qt::DashLine));
+            for(const auto& dot:dots)if(original.contains(dot.id))p.drawLine(map(original[dot.id]),map(dot.pt));
+            p.setBrush(Qt::NoBrush);
+            for(auto i=original.begin();i!=original.end();++i){
+                const auto pt=map(i.value());
+                const bool pending=model.sides.value(i.key(),-1)<0;
+                p.setPen(QPen(pending?amber:QColor("#77869a"),1.7));
+                p.drawEllipse(pt,9,9);
+                if(pending)p.drawText(pt+QPointF(10,-6),i.key().right(6));
+            }
         }
         fontAt(12,true); QVector<QRectF> labels; int hidden=0;
         for(const auto& dot:dots){
@@ -116,7 +175,7 @@ public:
         if(missing)notes<<tr("%1 台待指定").arg(missing);
         if(hidden)notes<<tr("%1 个标签已隐藏").arg(hidden);
         p.drawText(16,height()-38,p.fontMetrics().elidedText(notes.isEmpty()?tr("直线推进"):notes.join("  ·  "),Qt::ElideRight,width()-30));
-        p.drawText(16,height()-15,tr("段内按站号示意排列，位置与段长非实测。"));
+        p.drawText(16,height()-15,overlay?tr("空心圈为自由定位，虚线连接预计约束位置。仅显示本批有效点。"):tr("段内按站号示意排列，位置与段长非实测。"));
     }
 };
 }

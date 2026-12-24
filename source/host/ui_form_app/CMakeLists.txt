@@ -134,6 +134,7 @@ add_executable(ui_form_app
   src/RobotNavigation.cpp
   src/NavigationDialog.cpp
   src/TunnelNetwork.cpp
+  src/RangeJoint.cpp
   src/TunnelSurvey.cpp
   src/TunnelRoute.cpp
   src/TunnelRouteFit.cpp
@@ -244,7 +245,7 @@ if(BUILD_TESTING)
   target_link_libraries(tunnel_transition_test PRIVATE Qt${QT_MAJOR}::Widgets)
   add_executable(tunnel_route_settings_test test/tunnel_route_settings_test.cpp)
   target_link_libraries(tunnel_route_settings_test PRIVATE Qt${QT_MAJOR}::Widgets)
-  add_library(tunnel_test_solver STATIC src/TunnelNetwork.cpp src/TunnelSurvey.cpp
+  add_library(tunnel_test_solver STATIC src/TunnelNetwork.cpp src/TunnelSurvey.cpp src/RangeJoint.cpp
     src/TunnelRoute.cpp src/TunnelRouteFit.cpp)
   target_link_libraries(tunnel_test_solver PUBLIC Qt${QT_MAJOR}::Core)
   target_include_directories(tunnel_test_solver PUBLIC src PRIVATE

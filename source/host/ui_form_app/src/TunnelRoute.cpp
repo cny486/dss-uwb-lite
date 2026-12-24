@@ -282,7 +282,7 @@ struct Bend {
 };
 // Use a short window on each track, never the new point itself. The
 // orientation comes from measured chords, even inside a marked bend.
-void estimateWidth(const Config& cfg,const Samples& samples,const Decisions& route,
+void estimateWidth(const WidthStep& cfg,const Samples& samples,const Decisions& route,
                    const QString& key,Decision& d)
 {
     if (!d.widthPause.isEmpty()) return;
@@ -644,7 +644,7 @@ Decisions analyze(const Config& cfg,const Section& input,const Samples& samples)
     }
     if (cfg.widthEnabled && cfg.width>cfg.tolerance && cfg.tolerance>=0)
         for (auto it=out.begin();it!=out.end();++it)
-            estimateWidth(cfg,samples,out,it.key(),it.value());
+            estimateWidth(cfg.widthFor(it.key()),samples,out,it.key(),it.value());
     return out;
 }
 
